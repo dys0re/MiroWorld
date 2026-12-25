@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
 using MiroWorld.Core;
@@ -7,12 +7,14 @@ using MiroWorld.Windows;
 namespace MiroWorld.SessionAgent;
 
 public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISessionValidator sessionValidator,
-    Func<IReadOnlyList<WindowInfo>>? listWindows = null, IWindowFrameCapture? capture = null)
+    Func<IReadOnlyList<WindowInfo>>? listWindows = null, IWindowFrameCapture? capture = null, IWindowInputInjector? inputInjector = null)
 {
     private readonly HandshakeResult identity = new(Environment.ProcessId, WtsChildSessionService.CurrentSessionId,
         WtsChildSessionService.CurrentUser.Value, typeof(SessionAgentServer).Assembly.GetName().Version!.ToString());
     private readonly Func<IReadOnlyList<WindowInfo>> enumerate = listWindows ?? (() => new WindowEnumerator().ListWindows());
     private readonly IWindowFrameCapture frameCapture = capture ?? new PrintWindowFrameCapture();
+    private readonly IWindowInputInjector injector = inputInjector ?? new ChildWindowInputInjector(parentSessionId);
+    private byte[] screenshotScratch = [];
     private readonly OwnershipCoordinator ownership = new();
     private readonly ConcurrentDictionary<long, ProjectionSession> projections = new();
 
@@ -31,19 +33,24 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         RpcAction.Handshake => RpcResponse.Ok(request.Id, identity),
         RpcAction.Heartbeat => RpcResponse.Ok(request.Id, new HeartbeatResult(DateTimeOffset.UtcNow, identity.SessionId)),
         RpcAction.LaunchApp => Launch(request),
-        RpcAction.ListWindows => RpcResponse.Ok(request.Id, new ListWindowsResult(EnumerateAndReconcile().Select(window =>
-            window with { Owner = ownership.GetApplicationLease(window.Hwnd, window.Pid)?.Owner ?? OwnerRole.Agent }).ToArray())),
+        RpcAction.ListWindows => RpcResponse.Ok(request.Id, new ListWindowsResult(EnumerateAndReconcile())),
         RpcAction.StartProjection => StartProjection(request),
         RpcAction.StopProjection => request.Hwnd is > 0 and var hwnd
             ? RpcResponse.Ok(request.Id, new StopProjectionResult(hwnd, StopProjection(hwnd)))
             : RpcResponse.Reject(request.Id, "A positive HWND is required."),
         RpcAction.SetWindowOwner => SetWindowOwner(request),
         RpcAction.SetInputOwner => SetInputOwner(request),
+        RpcAction.SendWindowInput => SendWindowInput(request),
+        RpcAction.ResizeWindow => ResizeWindow(request),
+        RpcAction.CaptureWindowPng => CaptureWindowPng(request),
         RpcAction.Shutdown => Shutdown(request),
         _ => RpcResponse.Reject(request.Id, "Unknown RPC action.")
     };
 
-    private IReadOnlyList<WindowInfo> EnumerateAndReconcile()
+    private IReadOnlyList<WindowInfo> EnumerateAndReconcile() => ReconcileLiveWindows().Select(window =>
+        window with { Owner = ownership.EnsureWindowLease(window.Hwnd, window.Pid, OwnerRole.Agent).Owner }).ToArray();
+
+    private IReadOnlyList<WindowInfo> ReconcileLiveWindows()
     {
         var windows = enumerate();
         var live = new Dictionary<long, int>(windows.Count);
@@ -58,9 +65,60 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         return windows;
     }
 
+    // Looking up an action target must not register a new or reused HWND.
     private WindowInfo? FindWindow(long? hwnd) => hwnd is > 0
-        ? EnumerateAndReconcile().FirstOrDefault(window => window.Hwnd == hwnd)
+        ? ReconcileLiveWindows().FirstOrDefault(window => window.Hwnd == hwnd)
         : null;
+
+    // The pipe dispatch loop is serial: no lease transition can interleave with the native call.
+    private RpcResponse SendWindowInput(RpcRequest request)
+    {
+        if (FindWindow(request.Hwnd) is not { } window)
+            return WindowNotFound(request);
+        if (request.Input is not { } input || !input.IsValid())
+            return RpcResponse.Reject(request.Id, "INVALID: A valid input event is required.");
+        if (!ownership.CanExecuteInput(window.Hwnd, window.Pid, input.Actor, out var reason))
+            return RpcResponse.Reject(request.Id, "CONFLICT: " + reason);
+        return injector.TrySendInput(window, input, out var error)
+            ? RpcResponse.Ok(request.Id, new SendWindowInputResult(window.Hwnd, true))
+            : RpcResponse.Reject(request.Id, "REJECTED: " + error);
+    }
+
+    private RpcResponse ResizeWindow(RpcRequest request)
+    {
+        if (FindWindow(request.Hwnd) is not { } window)
+            return WindowNotFound(request);
+        if (!ownership.CanExecuteInput(window.Hwnd, window.Pid, OwnerRole.Human, out var reason))
+            return RpcResponse.Reject(request.Id, "CONFLICT: " + reason);
+        if (request.Width is not (>= 160 and <= 3840) || request.Height is not (>= 120 and <= 2160))
+            return RpcResponse.Reject(request.Id, "INVALID: Size must be within 160..3840 by 120..2160.");
+        var width = request.Width.Value;
+        var height = request.Height.Value;
+        return injector.TryResizeWindow(window, width, height, out var error)
+            ? RpcResponse.Ok(request.Id, new ResizeWindowResult(window.Hwnd, width, height))
+            : RpcResponse.Reject(request.Id, "REJECTED: " + error);
+    }
+
+    private RpcResponse CaptureWindowPng(RpcRequest request)
+    {
+        if (FindWindow(request.Hwnd) is not { } window)
+            return WindowNotFound(request);
+        try
+        {
+            if (!frameCapture.TryCapture(window, SharedMemoryFrameChannel.MaxCapacityBytes, ref screenshotScratch, out var frame))
+                return RpcResponse.Reject(request.Id, "REJECTED: Could not capture the target window.");
+            var png = WindowFramePng.Encode(frame, screenshotScratch);
+            return RpcResponse.Ok(request.Id, new CaptureWindowPngResult(window.Hwnd, frame.Width, frame.Height, png));
+        }
+        catch (Exception ex) when (ex is InvalidDataException or ArgumentException or System.Runtime.InteropServices.ExternalException)
+        {
+            return RpcResponse.Reject(request.Id, "REJECTED: Could not encode the target window as PNG.");
+        }
+    }
+
+    private static RpcResponse WindowNotFound(RpcRequest request) => request.Hwnd is > 0
+        ? RpcResponse.Reject(request.Id, "NOT_FOUND: HWND is not a visible top-level window in this session.")
+        : RpcResponse.Reject(request.Id, "INVALID: A positive HWND is required.");
 
     private RpcResponse StartProjection(RpcRequest request)
     {

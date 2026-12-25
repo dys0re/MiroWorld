@@ -1,16 +1,40 @@
-﻿using System.Buffers.Binary;
+using System.Buffers.Binary;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace MiroWorld.Core;
 
-public enum RpcAction { Handshake, Heartbeat, LaunchApp, Shutdown, ListWindows, StartProjection, StopProjection, SetWindowOwner, SetInputOwner }
+public enum RpcAction { Handshake, Heartbeat, LaunchApp, Shutdown, ListWindows, StartProjection, StopProjection, SetWindowOwner, SetInputOwner, SendWindowInput, ResizeWindow, CaptureWindowPng }
+
+public enum InputEventKind { MouseMove, MouseDown, MouseUp, MouseWheel, KeyDown, KeyUp, TextInput, Click, DoubleClick }
+public enum MouseButtonKind { Left, Right, Middle }
+
+public sealed record WindowInputEvent([property: JsonRequired] InputEventKind Kind, [property: JsonRequired] OwnerRole Actor,
+    double? NormX = null, double? NormY = null, int? X = null, int? Y = null, MouseButtonKind? Button = null,
+    int WheelDelta = 0, ushort VirtualKey = 0, string? Text = null)
+{
+    public bool IsValid() => Enum.IsDefined(Kind) && Enum.IsDefined(Actor) &&
+        (Button is null || Enum.IsDefined(Button.Value)) && (X is null) == (Y is null) &&
+        (NormX is null) == (NormY is null) &&
+        (NormX is null || double.IsFinite(NormX.Value) && double.IsFinite(NormY!.Value)) &&
+        (Kind switch
+        {
+            InputEventKind.KeyDown or InputEventKind.KeyUp => VirtualKey is > 0 and < 255,
+            InputEventKind.TextInput => Text is { Length: > 0 and <= 4096 },
+            InputEventKind.MouseWheel => WheelDelta != 0,
+            _ => true
+        });
+}
+
+public sealed record SendWindowInputResult(long Hwnd, bool Executed);
+public sealed record ResizeWindowResult(long Hwnd, int Width, int Height);
+public sealed record CaptureWindowPngResult(long Hwnd, int Width, int Height, string PngBase64);
 
 public sealed record RpcRequest([property: JsonRequired] Guid Id,
-    [property: JsonRequired] RpcAction Action, string? AppKey = null, long? Hwnd = null, OwnerRole? Owner = null)
+    [property: JsonRequired] RpcAction Action, string? AppKey = null, long? Hwnd = null, OwnerRole? Owner = null, WindowInputEvent? Input = null, int? Width = null, int? Height = null)
 {
-    public static RpcRequest Create(RpcAction action, string? appKey = null, long? hwnd = null, OwnerRole? owner = null) =>
-        new(Guid.NewGuid(), action, appKey, hwnd, owner);
+    public static RpcRequest Create(RpcAction action, string? appKey = null, long? hwnd = null, OwnerRole? owner = null, WindowInputEvent? input = null, int? width = null, int? height = null) =>
+        new(Guid.NewGuid(), action, appKey, hwnd, owner, input, width, height);
 }
 
 public sealed record RpcResponse([property: JsonRequired] Guid Id,
@@ -45,11 +69,14 @@ public sealed record SetInputOwnerResult([property: JsonRequired] OwnerRole Inpu
 public static class RpcMessages
 {
     public const int MaxPayloadBytes = 1024 * 1024;
+    // Base64 screenshots can be much larger than requests; keep the request limit unchanged.
+    public const int MaxPngBytes = 16 * 1024 * 1024;
+    private static int PayloadLimit<T>() => typeof(T) == typeof(RpcResponse) ? MaxPngBytes * 2 : MaxPayloadBytes;
     internal static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
     {
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         AllowDuplicateProperties = false,
-        Converters = { new JsonStringEnumConverter<RpcAction>(allowIntegerValues: false), new JsonStringEnumConverter<OwnerRole>(allowIntegerValues: false) }
+        Converters = { new JsonStringEnumConverter<RpcAction>(allowIntegerValues: false), new JsonStringEnumConverter<OwnerRole>(allowIntegerValues: false), new JsonStringEnumConverter<InputEventKind>(allowIntegerValues: false), new JsonStringEnumConverter<MouseButtonKind>(allowIntegerValues: false) }
     };
 
     public static async Task WriteAsync<T>(Stream stream, T message, CancellationToken cancellationToken = default)
@@ -57,7 +84,7 @@ public static class RpcMessages
     {
         ArgumentNullException.ThrowIfNull(message);
         var payload = JsonSerializer.SerializeToUtf8Bytes(message, Options);
-        if (payload.Length > MaxPayloadBytes)
+        if (payload.Length > PayloadLimit<T>())
             throw new InvalidDataException("RPC frame is too large.");
         var frame = new byte[sizeof(int) + payload.Length];
         BinaryPrimitives.WriteInt32LittleEndian(frame, payload.Length);
@@ -74,7 +101,7 @@ public static class RpcMessages
             return null;
         await stream.ReadExactlyAsync(header.AsMemory(1), cancellationToken);
         var length = BinaryPrimitives.ReadInt32LittleEndian(header);
-        if (length is <= 0 or > MaxPayloadBytes)
+        if (length <= 0 || length > PayloadLimit<T>())
             throw new InvalidDataException("Invalid RPC frame length.");
         var payload = new byte[length];
         await stream.ReadExactlyAsync(payload, cancellationToken);

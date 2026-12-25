@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO.Pipes;
 using MiroWorld.Core;
@@ -7,7 +7,7 @@ using MiroWorld.Windows;
 
 namespace MiroWorld.Tests;
 
-public sealed class SessionAgentPipeTests
+public sealed partial class SessionAgentPipeTests
 {
     private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(5);
 
@@ -304,7 +304,7 @@ public sealed class SessionAgentPipeTests
         finally { await StopAsync(server, budget); }
     }
 
-    private sealed class TestCapture : IWindowFrameCapture
+    internal sealed class TestCapture : IWindowFrameCapture
     {
         public bool TryCapture(WindowInfo window, int capacityBytes, ref byte[] scratch, out FrameInfo info)
         {
@@ -315,7 +315,7 @@ public sealed class SessionAgentPipeTests
         }
     }
 
-    private static async Task StopAsync(Task server, CancellationTokenSource budget)
+    internal static async Task StopAsync(Task server, CancellationTokenSource budget)
     {
         await budget.CancelAsync();
         try { await server.WaitAsync(TimeSpan.FromSeconds(5)); }

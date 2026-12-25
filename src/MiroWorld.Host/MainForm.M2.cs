@@ -1,4 +1,4 @@
-﻿using System.IO;
+using System.IO;
 using MiroWorld.Core;
 using MiroWorld.Windows;
 
@@ -16,6 +16,76 @@ internal sealed partial class MainForm
     private GlobalHotkeyManager? hotkey;
     private bool heartbeatInFlight;
     private bool m2Busy;
+    private readonly Button hideToTray = new() { Text = "Hide to Tray (Unity)", AutoSize = true };
+    private readonly Button copyCuaToken = new() { Text = "Copy CUA Token", AutoSize = true, Enabled = false };
+    private NotifyIcon? trayIcon;
+    private ContextMenuStrip? trayMenu;
+    private Rectangle? consoleBounds;
+    private bool consoleWasMaximized;
+    private CuaHttpServer? cua;
+
+    private void StartUnityServices()
+    {
+        trayMenu = new ContextMenuStrip();
+        trayMenu.Items.Add("Show Console", null, (_, _) => ShowConsole());
+        trayMenu.Items.Add("Task View (Ctrl+Alt+Space)", null, (_, _) => ToggleTaskView());
+        trayMenu.Items.Add("Exit", null, (_, _) => Close());
+        trayIcon = new NotifyIcon { Icon = SystemIcons.Application, Text = "MiroWorld Unity", ContextMenuStrip = trayMenu, Visible = true };
+        trayIcon.DoubleClick += (_, _) => ShowConsole();
+        hideToTray.Click += (_, _) => HideConsoleToTray();
+        copyCuaToken.Click += async (_, _) => await RunUiAsync(() =>
+        {
+            if (cua is { } server)
+                Clipboard.SetText(server.Token);
+            return Task.CompletedTask;
+        });
+        try
+        {
+            cua = new CuaHttpServer((request, token) => InvokeAsync(async ct =>
+            {
+                ct.ThrowIfCancellationRequested();
+                var rpc = agentConnection ?? throw new InvalidOperationException("Handshake first.");
+                return await SendAgentAsync(rpc, request);
+            }, token));
+            copyCuaToken.Enabled = true;
+        }
+        catch (Exception ex) when (IsOperational(ex)) { Log($"CUA listener could not start: {ex.Message}"); }
+        UpdateUi();
+    }
+
+    private void HideConsoleToTray()
+    {
+        if (consoleBounds is not null || trayIcon is null)
+            return;
+        consoleWasMaximized = WindowState == FormWindowState.Maximized;
+        consoleBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+        if (WindowState != FormWindowState.Normal)
+            WindowState = FormWindowState.Normal;
+        ShowInTaskbar = false;
+        Bounds = new Rectangle(new Point(-32000, -32000), consoleBounds.Value.Size);
+    }
+
+    private void ShowConsole()
+    {
+        if (consoleBounds is { } saved)
+        {
+            consoleBounds = null;
+            ShowInTaskbar = true;
+            Bounds = saved;
+            if (consoleWasMaximized)
+                WindowState = FormWindowState.Maximized;
+        }
+        else if (WindowState == FormWindowState.Minimized)
+            WindowState = FormWindowState.Normal;
+        Activate();
+    }
+
+    private void StopUnityServices()
+    {
+        cua?.Dispose();
+        trayIcon?.Dispose();
+        trayMenu?.Dispose();
+    }
 
     private void ResetAgentConnection()
     {
@@ -90,14 +160,15 @@ internal sealed partial class MainForm
             current.Close();
             return;
         }
-        var form = new AgentTaskViewForm(Screen.FromControl(this).WorkingArea);
+        var screen = consoleBounds is { } saved ? Screen.FromRectangle(saved) : Screen.FromControl(this);
+        var form = new AgentTaskViewForm(screen.WorkingArea);
         taskView = form;
         form.FormClosed += (_, _) => { if (taskView == form) taskView = null; };
         form.RefreshWindows += async () => await RefreshTaskViewAsync(form);
         form.Project += async window => await RunProjectionActionAsync(() => OpenProjectionAsync(window));
         form.ToggleOwner += async window => await RunProjectionActionAsync(() => ToggleOwnerAsync(window.Hwnd, window.Owner));
         form.Observe += async () => await RunUiAsync(() => ObserveHostAsync(form));
-        form.Show(this);
+        form.Show();
         _ = RefreshTaskViewAsync(form);
     }
 
@@ -158,6 +229,19 @@ internal sealed partial class MainForm
             form = new ProjectedWindowForm(window, channel);
             channel = null;
             form.ToggleOwner += async () => await RunProjectionActionAsync(() => ToggleOwnerAsync(window.Hwnd, form.OwnerRole));
+            var moveInFlight = false;
+            form.InputEvent += async input =>
+            {
+                var move = input.Kind == InputEventKind.MouseMove;
+                if (move && moveInFlight)
+                    return;
+                if (move)
+                    moveInFlight = true;
+                try { await ForwardProjectionAsync(rpc, RpcRequest.Create(RpcAction.SendWindowInput, hwnd: window.Hwnd, input: input), move); }
+                finally { if (move) moveInFlight = false; }
+            };
+            form.ResizeRequested += async (width, height) => await ForwardProjectionAsync(rpc,
+                RpcRequest.Create(RpcAction.ResizeWindow, hwnd: window.Hwnd, width: width, height: height));
             projections.Add(window.Hwnd, form);
             form.Show(); // No owner: a normal independent taskbar and Alt+Tab window.
             form.FormClosed += async (_, _) =>
@@ -174,6 +258,18 @@ internal sealed partial class MainForm
             await StopProjectionAsync(rpc, window.Hwnd);
             throw;
         }
+    }
+
+    private async Task ForwardProjectionAsync(NamedPipeRpcConnection rpc, RpcRequest request, bool quiet = false)
+    {
+        try
+        {
+            var response = await SendAgentAsync(rpc, request);
+            if (!response.Success && !quiet)
+                Log($"{request.Action} rejected: {response.Error}");
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) when (IsOperational(ex)) { Log($"{request.Action}: {ex.Message}"); }
     }
 
     private async Task StopProjectionAsync(NamedPipeRpcConnection rpc, long hwnd)
@@ -245,9 +341,7 @@ internal sealed partial class MainForm
         form.Close();
         if (workspace.State == WorkspaceState.ConnectedInteractive && view is not null)
             await SetInteractiveModeAsync(false);
-        if (WindowState == FormWindowState.Minimized)
-            WindowState = FormWindowState.Normal;
-        Activate();
+        ShowConsole();
         UpdateUi();
     }
 

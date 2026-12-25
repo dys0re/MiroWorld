@@ -1,8 +1,8 @@
-﻿using MiroWorld.Core;
+using MiroWorld.Core;
 
 namespace MiroWorld.Tests;
 
-public sealed class OwnershipCoordinatorTests
+public sealed partial class OwnershipCoordinatorTests
 {
     [Fact]
     public async Task ConcurrentAssignmentsLeaveOneOwnerPerWindowAndKeepOtherWindowsIndependent()

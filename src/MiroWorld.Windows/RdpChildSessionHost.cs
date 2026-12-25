@@ -46,6 +46,8 @@ public sealed class RdpChildSessionHost : AxHost
     }
 
     public Guid ClassId { get; }
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public bool EnableFrameBufferRedirection { get; set; } = false;
     public bool? FrameBufferRedirectionSupported { get; private set; }
     public bool IsInteractive { get; private set; }
     [Browsable(false), DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -138,17 +140,20 @@ public sealed class RdpChildSessionHost : AxHost
         object enabled = true;
         extended!.PutProperty("ConnectToChildSession", ref enabled); // Mandatory; never fall back to ordinary RDP.
         var fbEnabled = false;
-        try
+        if (EnableFrameBufferRedirection)
         {
-            enabled = true;
-            extended.PutProperty("EnableFrameBufferRedirection", ref enabled);
-            fbEnabled = true;
-            FrameBufferRedirectionSupported = true;
-        }
-        catch (Exception ex) when (ex is COMException or ArgumentException or NotSupportedException)
-        {
-            FrameBufferRedirectionSupported = false;
-            Diagnostic?.Invoke($"Frame-buffer redirection unavailable (0x{ex.HResult:X8}); continuing with embedded RDP.");
+            try
+            {
+                enabled = true;
+                extended.PutProperty("EnableFrameBufferRedirection", ref enabled);
+                fbEnabled = true;
+                FrameBufferRedirectionSupported = true;
+            }
+            catch (Exception ex) when (ex is COMException or ArgumentException or NotSupportedException)
+            {
+                FrameBufferRedirectionSupported = false;
+                Diagnostic?.Invoke($"Frame-buffer redirection unavailable (0x{ex.HResult:X8}); continuing with embedded RDP.");
+            }
         }
 
         var startupApplied = false;
