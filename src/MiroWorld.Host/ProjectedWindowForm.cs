@@ -18,6 +18,7 @@ internal sealed class ProjectedWindowForm : Form
     private readonly HashSet<MouseButtons> heldButtons = [];
     private readonly HashSet<Keys> forwardedKeys = [];
     private Bitmap? bitmap;
+    private CaptionDragRect caption;
     private Point frameAnchor, appliedAnchor;
     private Icon? windowIcon;
     private byte[] scratch = [];
@@ -59,6 +60,13 @@ internal sealed class ProjectedWindowForm : Form
         MouseMove += (_, e) => ForwardMouse(InputEventKind.MouseMove, e);
         MouseDown += (_, e) =>
         {
+            if (e.Button == MouseButtons.Left && (ModifierKeys & Keys.Alt) != 0)
+            {
+                ReleaseCapture();
+                var screen = PointToScreen(e.Location);
+                SendMessage(Handle, WmNcLeftDown, HtCaption, (screen.X & 0xffff) | (screen.Y << 16));
+                return;
+            }
             if (e.Button == MouseButtons.Left && OwnerRole == OwnerRole.Agent &&
                 (lastReadOnlyClick is not { } last || Stopwatch.GetElapsedTime(last) >= TimeSpan.FromSeconds(3)))
             {
@@ -67,14 +75,9 @@ internal sealed class ProjectedWindowForm : Form
                     this, new Point(e.X + 12, e.Y + 16), 2200);
                 ReadOnlyClicked?.Invoke();
             }
-            if (e.Button == MouseButtons.Left && (ModifierKeys & Keys.Alt) != 0)
-            {
-                ReleaseCapture();
-                SendMessage(Handle, WmNcLeftDown, HtCaption, 0);
-                return;
-            }
             ForwardMouse(InputEventKind.MouseDown, e);
         };
+        MouseCaptureChanged += (_, _) => ReleaseLostButtons();
         MouseUp += (_, e) => ForwardMouse(InputEventKind.MouseUp, e);
         MouseWheel += (_, e) => ForwardMouse(InputEventKind.MouseWheel, e);
         KeyDown += (_, e) => ForwardKeyDown(e);
@@ -136,6 +139,12 @@ internal sealed class ProjectedWindowForm : Form
 
     protected override void WndProc(ref Message m)
     {
+        FocusDiagnostics.Trace(this, m);
+        if (m.Msg is 0xA3 or 0xA4 or 0xA5 && m.WParam == HtCaption)
+        {
+            m.Result = 0;
+            return;
+        }
         if (m.Msg == WmNcCalcSize)
         {
             m.Result = 0; // Keep the native sizing behavior, but make the entire HWND client area.
@@ -145,12 +154,28 @@ internal sealed class ProjectedWindowForm : Form
         {
             var packed = unchecked((int)(long)m.LParam);
             var point = PointToClient(new Point((short)packed, (short)(packed >> 16)));
-            m.Result = (ModifierKeys & Keys.Alt) == 0 ? HitTest(point, ClientSize) : HtClient;
+            m.Result = ResolveHitTest(point, ClientSize, bitmap?.Size ?? Size.Empty, frameAnchor, caption,
+                (ModifierKeys & Keys.Alt) != 0, heldButtons.Count != 0);
             return;
         }
         if (taskbar.ProcessMessage(m.HWnd, m.Msg, m.WParam))
             return;
         base.WndProc(ref m);
+    }
+
+    internal static int ResolveHitTest(Point clientPoint, Size clientSize, Size frameSize, Point anchor,
+        CaptionDragRect caption, bool altHeld, bool hasHeldButtons)
+    {
+        if (!new Rectangle(Point.Empty, clientSize).Contains(clientPoint) || altHeld)
+            return HtClient;
+        var edge = HitTest(clientPoint, clientSize);
+        if (edge != HtClient)
+            return edge;
+        if (frameSize.Width <= 0 || frameSize.Height <= 0 || !caption.IsValid || hasHeldButtons)
+            return HtClient;
+        var point = ToMainWindowPoint(clientPoint, clientSize, frameSize, anchor);
+        return (ulong)((long)point.X - caption.X) < (ulong)caption.Width &&
+            (ulong)((long)point.Y - caption.Y) < (ulong)caption.Height ? HtCaption : HtClient;
     }
 
     internal static int HitTest(Point point, Size size)
@@ -217,6 +242,16 @@ internal sealed class ProjectedWindowForm : Form
         Invalidate();
     }
 
+    private void ReleaseLostButtons()
+    {
+        if (disposed || Disposing || inSizeMove || heldButtons.Count == 0 || Capture)
+            return;
+        var point = PointToClient(MousePosition);
+        foreach (var button in heldButtons.Order().ToArray())
+            ForwardMouse(InputEventKind.MouseUp, new MouseEventArgs(button, 0, point.X, point.Y, 0));
+        heldButtons.Clear();
+    }
+
     private void ForwardMouse(InputEventKind kind, MouseEventArgs e)
     {
         if (OwnerRole != OwnerRole.Human)
@@ -243,13 +278,14 @@ internal sealed class ProjectedWindowForm : Form
             case InputEventKind.MouseDown:
                 if (button is null || !heldButtons.Add(e.Button))
                     return;
-                Focus();
-                Capture = true;
+                if (!Capture)
+                    Capture = true;
                 break;
             case InputEventKind.MouseUp:
                 if (button is null || !heldButtons.Remove(e.Button))
                     return;
-                Capture = heldButtons.Count > 0;
+                if (heldButtons.Count == 0 && Capture)
+                    Capture = false;
                 break;
         }
         var (nx, ny) = NormalizePoint(e.Location, ClientSize);
@@ -317,8 +353,8 @@ internal sealed class ProjectedWindowForm : Form
         {
             // WM_NCCALCSIZE makes native window size equal to client size. Move and resize together.
             var origin = Reanchor(Location, appliedAnchor, frameAnchor);
-            SetBounds(origin.X, origin.Y, bitmap.Width, bitmap.Height);
-            appliedAnchor = frameAnchor;
+            if (SetWindowPos(Handle, 0, origin.X, origin.Y, bitmap.Width, bitmap.Height, 0x0004 | 0x0010 | 0x0200))
+                appliedAnchor = frameAnchor;
         }
     }
 
@@ -343,6 +379,7 @@ internal sealed class ProjectedWindowForm : Form
                     Marshal.Copy(scratch, row * frame.Stride, bits.Scan0 + row * bits.Stride, frame.Width * 4);
         }
         finally { bitmap.UnlockBits(bits); }
+        caption = frame.Caption;
         frameAnchor = new Point(frame.AnchorOffsetX, frame.AnchorOffsetY);
         Invalidate();
     }
@@ -386,6 +423,8 @@ internal sealed class ProjectedWindowForm : Form
             base.Dispose(disposing);
     }
 
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
     [DllImport("user32.dll", EntryPoint = "SendMessageW")]
     private static extern nint SendMessage(nint hwnd, uint message, nint wParam, nint lParam);

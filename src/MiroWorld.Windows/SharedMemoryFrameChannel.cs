@@ -1,4 +1,4 @@
-﻿using System.IO;
+using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Security.AccessControl;
 
@@ -7,7 +7,8 @@ namespace MiroWorld.Windows;
 public sealed unsafe class SharedMemoryFrameChannel : IFrameTransport
 {
     private const int PrefixBytes = 8; // Aligned uint sequence at file offset zero.
-    private const int FrameHeaderBytes = 32;
+    private const int FrameHeaderBytes = 48;
+    private const int Version = 2;
     public const int MaxCapacityBytes = 64 * 1024 * 1024;
     private readonly object gate = new();
     private readonly MemoryMappedFile mapping;
@@ -28,9 +29,21 @@ public sealed unsafe class SharedMemoryFrameChannel : IFrameTransport
         var access = writer ? MemoryMappedFileAccess.ReadWrite : MemoryMappedFileAccess.Read;
         var length = PrefixBytes + 2 * SlotSize(capacity);
         if (writer)
+        {
             file.SetLength(length);
+            file.Position = 4;
+            file.Write(BitConverter.GetBytes(Version));
+        }
         else if (file.Length != length)
             throw new InvalidDataException("Frame channel length does not match capacity.");
+        else
+        {
+            file.Position = 4;
+            Span<byte> version = stackalloc byte[4];
+            file.ReadExactly(version);
+            if (BitConverter.ToInt32(version) != Version)
+                throw new InvalidDataException("Unsupported frame channel version.");
+        }
         mapping = MemoryMappedFile.CreateFromFile(file, mapName: null, length, access, HandleInheritability.None, leaveOpen: false);
         try
         {
@@ -89,6 +102,10 @@ public sealed unsafe class SharedMemoryFrameChannel : IFrameTransport
             *(long*)(slot + 16) = info.TimestampTicks;
             *(int*)(slot + 24) = info.AnchorOffsetX;
             *(int*)(slot + 28) = info.AnchorOffsetY;
+            *(int*)(slot + 32) = info.Caption.X;
+            *(int*)(slot + 36) = info.Caption.Y;
+            *(int*)(slot + 40) = info.Caption.Width;
+            *(int*)(slot + 44) = info.Caption.Height;
             pixels.CopyTo(new Span<byte>(slot + FrameHeaderBytes, length));
             Interlocked.Increment(ref sequence);
             return true;
@@ -108,7 +125,8 @@ public sealed unsafe class SharedMemoryFrameChannel : IFrameTransport
                 return false;
             var slot = Slot(before);
             var candidate = new FrameInfo(*(int*)slot, *(int*)(slot + 4), *(int*)(slot + 8), *(long*)(slot + 16),
-                *(int*)(slot + 24), *(int*)(slot + 28));
+                *(int*)(slot + 24), *(int*)(slot + 28),
+                new CaptionDragRect(*(int*)(slot + 32), *(int*)(slot + 36), *(int*)(slot + 40), *(int*)(slot + 44)));
             if (!candidate.TryGetByteCount(CapacityBytes, out var length))
                 return false; // Also rejects the initial all-zero header.
             if (scratch.Length < length)

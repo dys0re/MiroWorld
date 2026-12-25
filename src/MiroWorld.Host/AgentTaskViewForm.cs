@@ -4,6 +4,12 @@ namespace MiroWorld.Host;
 
 internal sealed class AgentTaskViewForm : Form
 {
+    protected override void WndProc(ref Message m)
+    {
+        FocusDiagnostics.Trace(this, m);
+        base.WndProc(ref m);
+    }
+
     private readonly ListView desktop = CreateList();
     private readonly ListView child = CreateList();
     private readonly Button project = new() { Text = "投射窗口", AutoSize = true, Enabled = false };

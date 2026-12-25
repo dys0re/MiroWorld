@@ -53,12 +53,16 @@ internal static class WindowFamilyResolver
         return false;
     }
 
-    internal static List<nint> Resolve(nint root, int pid)
+    internal static List<nint> Resolve(nint root, int pid) => Resolve(root, pid, out _);
+
+    internal static List<nint> Resolve(nint root, int pid, out bool hasActiveMenuOrPopup)
     {
+        hasActiveMenuOrPopup = false;
         List<nint> family = [];
         var tid = GetWindowThreadProcessId(root, out var actual);
         if (tid == 0 || actual != pid || !WindowEnumerator.TryGetVisibleBounds(root, out _)) return family;
-        var context = TryInfo(tid, out var info) && OwnedBy(GetAncestor(
+        var hasInfo = TryInfo(tid, out var info);
+        var context = hasInfo && OwnedBy(GetAncestor(
             info.MenuOwner != 0 ? info.MenuOwner : info.Active, 2), root, pid);
         var name = new StringBuilder(256);
         EnumWindows((hwnd, state) =>
@@ -78,6 +82,8 @@ internal static class WindowFamilyResolver
                 family.Add(hwnd);
             return true;
         }, 0);
+        hasActiveMenuOrPopup = !hasInfo || (info.Flags & MenuFlags) != 0 ||
+            (info.Active != root && family.Contains(info.Active));
         family.Reverse();
         return family;
     }

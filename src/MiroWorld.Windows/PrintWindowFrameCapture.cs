@@ -14,7 +14,8 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture
         if (!WindowEnumerator.IsWindowAlive(hwnd, window.Pid) || !WindowEnumerator.TryGetVisibleBounds(hwnd, out var mainRect))
             return false;
         var members = new List<(nint Hwnd, WindowEnumerator.Rect Bounds)>();
-        foreach (var member in WindowFamilyResolver.Resolve(hwnd, window.Pid))
+        var family = WindowFamilyResolver.Resolve(hwnd, window.Pid, out var active);
+        foreach (var member in family)
         {
             if (member == hwnd)
                 members.Add((member, mainRect));
@@ -58,7 +59,8 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture
                     // BI_RGB does not define the fourth byte; expose opaque BGRA.
                     for (var i = 3; i < length; i += 4)
                         scratch[i] = 255;
-                    info = frame;
+                    var overlays = members.Where(member => member.Hwnd != hwnd).Select(member => member.Bounds).ToArray();
+                    info = frame with { Caption = WindowCaptionResolver.Resolve(hwnd, window.Pid, mainRect, active, overlays) };
                     return true;
                 }
                 finally { SelectObject(dc, old); }
