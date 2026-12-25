@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using MiroWorld.Core;
 using MiroWorld.Windows;
@@ -16,6 +17,8 @@ internal sealed partial class MainForm
     private GlobalHotkeyManager? hotkey;
     private bool heartbeatInFlight;
     private bool m2Busy;
+    private long? lastInputRejection;
+    private long? lastResizeRejection;
     private readonly Button hideToTray = new() { Text = "Hide to Tray (Unity)", AutoSize = true };
     private readonly Button copyCuaToken = new() { Text = "Copy CUA Token", AutoSize = true, Enabled = false };
     private NotifyIcon? trayIcon;
@@ -318,6 +321,7 @@ internal sealed partial class MainForm
             if (agentConnection != rpc)
                 throw new OperationCanceledException();
             form.OpenTaskView += OpenTaskView;
+            form.ReadOnlyClicked += () => Log("当前窗口由 Agent 托管（只读），按 Ctrl+Alt+T 或在任务栏缩略图点击“接管”即可操作");
             form.ToggleOwner += async () => await RunProjectionActionAsync(() => ToggleOwnerAsync(window.Hwnd, form.OwnerRole));
             var moveInFlight = false;
             form.InputEvent += async input =>
@@ -327,7 +331,7 @@ internal sealed partial class MainForm
                     return;
                 if (move)
                     moveInFlight = true;
-                try { await ForwardProjectionAsync(rpc, RpcRequest.Create(RpcAction.SendWindowInput, hwnd: window.Hwnd, input: input), move); }
+                try { await ForwardProjectionAsync(rpc, RpcRequest.Create(RpcAction.SendWindowInput, hwnd: window.Hwnd, input: input)); }
                 finally { if (move) moveInFlight = false; }
             };
             form.ResizeRequested += async (width, height) => await ForwardProjectionAsync(rpc,
@@ -350,16 +354,25 @@ internal sealed partial class MainForm
         }
     }
 
-    private async Task ForwardProjectionAsync(NamedPipeRpcConnection rpc, RpcRequest request, bool quiet = false)
+    private async Task ForwardProjectionAsync(NamedPipeRpcConnection rpc, RpcRequest request)
     {
         try
         {
             var response = await SendAgentAsync(rpc, request);
-            if (!response.Success && !quiet)
-                Log($"{request.Action} rejected: {response.Error}");
+            if (!response.Success)
+                LogProjectionRejection(request, response.Error);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) when (IsOperational(ex)) { Log($"{request.Action}: {ex.Message}"); }
+    }
+
+    private void LogProjectionRejection(RpcRequest request, string? error)
+    {
+        ref var last = ref (request.Action == RpcAction.ResizeWindow ? ref lastResizeRejection : ref lastInputRejection);
+        if (last is { } timestamp && Stopwatch.GetElapsedTime(timestamp) < TimeSpan.FromSeconds(3))
+            return;
+        last = Stopwatch.GetTimestamp();
+        Log($"{request.Action} rejected (HWND 0x{request.Hwnd:X}): {error}");
     }
 
     private async Task StopProjectionAsync(NamedPipeRpcConnection rpc, long hwnd)

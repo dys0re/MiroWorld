@@ -85,7 +85,10 @@ public sealed partial class SessionAgentPipeTests
             Volatile.Write(ref pid, TestWindow.Pid + 1);
             Assert.StartsWith("CONFLICT:", (await Input(OwnerRole.Agent)).Error);
             Assert.Single(injector.Inputs);
+            Assert.Empty(injector.Activations); // Agent assignments do not steal foreground.
+            injector.RejectActivation = true;
             Assert.Equal(OwnerRole.Human, (await Assign(OwnerRole.Human)).ReadResult<SetWindowOwnerResult>().Owner);
+            Assert.Equal((TestWindow.Hwnd, TestWindow.Pid + 1), Assert.Single(injector.Activations));
             Assert.StartsWith("CONFLICT:", (await Input(OwnerRole.Agent)).Error);
             Assert.True((await Input(OwnerRole.Human)).ReadResult<SendWindowInputResult>().Executed);
             Assert.StartsWith("INVALID:", (await Resize(159, 480)).Error);
@@ -131,6 +134,8 @@ public sealed partial class SessionAgentPipeTests
         var injector = new ChildWindowInputInjector(WtsChildSessionService.CurrentSessionId);
         Assert.False(injector.TrySendInput(TestWindow, new(InputEventKind.Click, OwnerRole.Agent), out var inputError));
         Assert.False(injector.TryResizeWindow(TestWindow, 640, 480, out var resizeError));
+        Assert.False(injector.TryActivateWindow(TestWindow, out var activationError));
+        Assert.Contains("child session", activationError);
         Assert.Contains("child session", inputError);
         Assert.Contains("child session", resizeError);
     }
@@ -141,7 +146,15 @@ public sealed partial class SessionAgentPipeTests
     {
         public ConcurrentQueue<(long Hwnd, WindowInputEvent Input)> Inputs { get; } = new();
         public ConcurrentQueue<(long Hwnd, int Width, int Height)> Sizes { get; } = new();
+        public ConcurrentQueue<(long Hwnd, int Pid)> Activations { get; } = new();
         public volatile bool Reject;
+        public volatile bool RejectActivation;
+        public bool TryActivateWindow(WindowInfo window, out string error)
+        {
+            Activations.Enqueue((window.Hwnd, window.Pid));
+            error = RejectActivation ? "Could not activate target." : string.Empty;
+            return !RejectActivation;
+        }
         public bool TrySendInput(WindowInfo window, WindowInputEvent input, out string error)
         {
             Inputs.Enqueue((window.Hwnd, input));
