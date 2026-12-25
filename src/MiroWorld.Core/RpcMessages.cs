@@ -58,7 +58,8 @@ public sealed record ShutdownResult([property: JsonRequired] bool Accepted);
 public sealed record WindowInfo([property: JsonRequired] long Hwnd, [property: JsonRequired] string Title,
     [property: JsonRequired] string ProcessName, [property: JsonRequired] int Pid,
     [property: JsonRequired] int Width, [property: JsonRequired] int Height, [property: JsonRequired] OwnerRole Owner);
-public sealed record ListWindowsResult([property: JsonRequired] IReadOnlyList<WindowInfo> Windows);
+public sealed record ListWindowsResult([property: JsonRequired] IReadOnlyList<WindowInfo> Windows,
+    IReadOnlyList<long>? ProjectedHwnds = null);
 public sealed record StartProjectionResult([property: JsonRequired] long Hwnd,
     [property: JsonRequired] string ChannelPath, [property: JsonRequired] int CapacityBytes);
 public sealed record StopProjectionResult([property: JsonRequired] long Hwnd, [property: JsonRequired] bool Stopped);

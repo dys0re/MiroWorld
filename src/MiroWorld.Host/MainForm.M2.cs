@@ -103,20 +103,26 @@ internal sealed partial class MainForm
         taskView?.Close();
     }
 
-    private async Task<RpcResponse> SendAgentAsync(NamedPipeRpcConnection rpc, RpcRequest request)
+    private async Task<RpcResponse> SendAgentAsync(NamedPipeRpcConnection rpc, RpcRequest request, CancellationToken cancellationToken = default)
     {
         if (agentConnection != rpc || connection is null)
             throw new OperationCanceledException();
         var token = connection.Token;
+        using var queued = CancellationTokenSource.CreateLinkedTokenSource(token, cancellationToken);
         try
         {
             if (RequireChildSession() != agent!.SessionId)
                 throw new UnauthorizedAccessException("Child session changed; perform a new handshake.");
-            var result = await rpc.SendAsync(request, RpcTimeout, token);
+            var result = await rpc.SendAsync(request, RpcTimeout, queued.Token);
             token.ThrowIfCancellationRequested();
             if (agentConnection != rpc)
                 throw new OperationCanceledException();
             return result;
+        }
+        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested &&
+            !token.IsCancellationRequested && ex.CancellationToken == queued.Token)
+        {
+            throw; // The projection closed before the request started; the pipe is still usable.
         }
         catch
         {
@@ -147,8 +153,9 @@ internal sealed partial class MainForm
             VerifyHeartbeat(await SendAgentAsync(rpc, RpcRequest.Create(RpcAction.Heartbeat)));
             if (projections.Count > 0)
             {
+                var snapshot = projections.ToArray();
                 var response = await SendAgentAsync(rpc, RpcRequest.Create(RpcAction.ListWindows));
-                SyncProjectionMetadata(response.ReadResult<ListWindowsResult>().Windows, syncOwner: false);
+                SyncProjectionMetadata(response.ReadResult<ListWindowsResult>(), snapshot, syncOwner: false);
             }
         }
         catch (Exception ex) when (IsOperational(ex) || ex is OperationCanceledException)
@@ -204,26 +211,29 @@ internal sealed partial class MainForm
                 form.SetWindows(desktop, [], "请连接子会话并完成 Agent 握手。");
                 return;
             }
+            var snapshot = projections.ToArray();
             var response = await SendAgentAsync(rpc, RpcRequest.Create(RpcAction.ListWindows));
             if (taskView == form && !form.IsDisposed)
             {
-                var windows = response.ReadResult<ListWindowsResult>().Windows;
-                SyncProjectionMetadata(windows, syncOwner: true);
-                form.SetWindows(desktop, windows, "投射窗仅供观察；接管与归还仅更改租约。");
+                var listed = response.ReadResult<ListWindowsResult>();
+                SyncProjectionMetadata(listed, snapshot, syncOwner: true);
+                form.SetWindows(desktop, listed.Windows, "投射窗仅供观察；接管与归还仅更改租约。");
             }
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) when (IsOperational(ex)) { Log($"Task View: {ex.Message}"); }
     }
 
-    private void SyncProjectionMetadata(IReadOnlyList<WindowInfo> windows, bool syncOwner)
+    private void SyncProjectionMetadata(ListWindowsResult listed, KeyValuePair<long, ProjectedWindowForm>[] snapshot, bool syncOwner)
     {
-        foreach (var (hwnd, form) in projections.ToArray())
-            if (!windows.Any(w => w.Hwnd == hwnd && w.Pid == form.TargetPid))
-                CloseGoneForm(hwnd, form.TargetPid);
-        foreach (var window in windows)
+        // The visible list omits minimized/hidden windows; only the agent knows which projections died.
+        if (listed.ProjectedHwnds is { } active)
+            foreach (var (hwnd, form) in snapshot)
+                if (!active.Contains(hwnd) && projections.TryGetValue(hwnd, out var current) && current == form)
+                    CloseGoneForm(hwnd, form.TargetPid);
+        foreach (var window in listed.Windows)
         {
-            if (!projections.TryGetValue(window.Hwnd, out var form))
+            if (!projections.TryGetValue(window.Hwnd, out var form) || form.TargetPid != window.Pid)
                 continue;
             form.UpdateWindowMetadata(window.Title, null);
             if (syncOwner)
@@ -310,7 +320,7 @@ internal sealed partial class MainForm
         }
         var rpc = agentConnection ?? throw new InvalidOperationException("Handshake first.");
         var response = await SendAgentAsync(rpc, RpcRequest.Create(RpcAction.StartProjection, hwnd: window.Hwnd, targetPid: window.Pid));
-        if (CloseGone(response, window.Hwnd, window.Pid)) return;
+        if (HandleUnavailable(response, window.Hwnd, window.Pid)) return;
         var projection = response.ReadResult<StartProjectionResult>();
         if (projection.Hwnd != window.Hwnd)
             throw new InvalidDataException("Projection HWND mismatch.");
@@ -356,8 +366,9 @@ internal sealed partial class MainForm
     {
         try
         {
-            var response = await SendAgentAsync(rpc, request);
-            if (token.IsCancellationRequested || CloseGone(response, request.Hwnd!.Value, request.TargetPid!.Value)) return;
+            token.ThrowIfCancellationRequested();
+            var response = await SendAgentAsync(rpc, request, token);
+            if (token.IsCancellationRequested || HandleUnavailable(response, request.Hwnd!.Value, request.TargetPid!.Value)) return;
             if (!response.Success)
                 LogProjectionRejection(request, response.Error);
         }
@@ -365,8 +376,13 @@ internal sealed partial class MainForm
         catch (Exception ex) when (IsOperational(ex)) { Log($"{request.Action}: {ex.Message}"); }
     }
 
-    private bool CloseGone(RpcResponse response, long hwnd, int pid)
+    private bool HandleUnavailable(RpcResponse response, long hwnd, int pid)
     {
+        if (response.Error?.StartsWith("WINDOW_HIDDEN:", StringComparison.Ordinal) == true)
+        {
+            Log(response.Error);
+            return true;
+        }
         if (response.Error?.StartsWith("WINDOW_GONE:", StringComparison.Ordinal) != true) return false;
         CloseGoneForm(hwnd, pid);
         return true;
@@ -402,7 +418,7 @@ internal sealed partial class MainForm
         var rpc = agentConnection ?? throw new InvalidOperationException("Handshake first.");
         var next = owner == OwnerRole.Human ? OwnerRole.Agent : OwnerRole.Human;
         var response = await SendAgentAsync(rpc, RpcRequest.Create(RpcAction.SetWindowOwner, hwnd: hwnd, owner: next, targetPid: pid));
-        if (CloseGone(response, hwnd, pid)) return;
+        if (HandleUnavailable(response, hwnd, pid)) return;
         var assigned = response.ReadResult<SetWindowOwnerResult>();
         if (assigned.Hwnd != hwnd)
             throw new InvalidDataException("Owner response HWND mismatch.");

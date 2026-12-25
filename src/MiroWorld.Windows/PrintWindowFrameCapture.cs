@@ -11,13 +11,19 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture
     {
         info = default;
         var hwnd = (nint)window.Hwnd;
-        if (!WindowEnumerator.IsSameProcess(hwnd, window.Pid) || !WindowEnumerator.TryGetVisibleBounds(hwnd, out var rect) ||
-            rect.Width > int.MaxValue / 4)
+        if (!WindowEnumerator.IsWindowAlive(hwnd, window.Pid) || !WindowEnumerator.TryGetVisibleBounds(hwnd, out var mainRect))
             return false;
-        var family = WindowFamilyResolver.Resolve(hwnd, window.Pid);
-        if (family.Count == 0) return false;
-        var frame = new FrameInfo(rect.Width, rect.Height, rect.Width * 4, DateTime.UtcNow.Ticks);
-        if (!frame.TryGetByteCount(capacityBytes, out var length))
+        var members = new List<(nint Hwnd, WindowEnumerator.Rect Bounds)>();
+        foreach (var member in WindowFamilyResolver.Resolve(hwnd, window.Pid))
+        {
+            if (member == hwnd)
+                members.Add((member, mainRect));
+            else if (WindowEnumerator.IsWindowAlive(member, window.Pid) && WindowEnumerator.TryGetVisibleBounds(member, out var bounds))
+                members.Add((member, bounds));
+        }
+        if (!members.Exists(member => member.Hwnd == hwnd) ||
+            !TryGetFrameLayout(mainRect, members.Select(member => member.Bounds), capacityBytes, out var unionRect, out var frame) ||
+            !frame.TryGetByteCount(capacityBytes, out var length))
             return false;
         var dc = CreateCompatibleDC(0);
         if (dc == 0)
@@ -39,11 +45,12 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture
                     return false;
                 try
                 {
-                    if (!PrintWindow(hwnd, dc, RenderFullContent) || !WindowEnumerator.IsSameProcess(hwnd, window.Pid))
+                    if (!PatBlt(dc, 0, 0, frame.Width, frame.Height, 0x00000042)) // BLACKNESS, for gaps between members.
                         return false;
-                    foreach (var popup in family.Skip(1))
-                        Overlay(dc, rect, popup, window.Pid, capacityBytes);
-                    if (!WindowEnumerator.IsSameProcess(hwnd, window.Pid)) return false;
+                    foreach (var member in members)
+                        if (!Overlay(dc, unionRect, member.Hwnd, member.Bounds, window.Pid))
+                            return false;
+                    if (!WindowEnumerator.IsWindowAlive(hwnd, window.Pid)) return false;
                     GdiFlush();
                     if (scratch.Length < length)
                         scratch = new byte[length];
@@ -61,30 +68,48 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture
         finally { DeleteDC(dc); }
     }
 
-    private static void Overlay(nint canvas, WindowEnumerator.Rect main, nint hwnd, int pid, int capacity)
+    internal static bool TryGetFrameLayout(WindowEnumerator.Rect mainRect, IEnumerable<WindowEnumerator.Rect> members,
+        int capacity, out WindowEnumerator.Rect unionRect, out FrameInfo frame)
     {
-        if (!WindowEnumerator.IsSameProcess(hwnd, pid) || !WindowEnumerator.TryGetVisibleBounds(hwnd, out var rect) ||
-            rect.Width > capacity / 4 / rect.Height) return;
-        int x = Math.Max(main.Left, rect.Left), y = Math.Max(main.Top, rect.Top);
-        int right = Math.Min(main.Right, rect.Right), bottom = Math.Min(main.Bottom, rect.Bottom);
-        if (right <= x || bottom <= y) return;
+        unionRect = mainRect;
+        frame = default;
+        foreach (var rect in members)
+        {
+            unionRect.Left = Math.Min(unionRect.Left, rect.Left);
+            unionRect.Top = Math.Min(unionRect.Top, rect.Top);
+            unionRect.Right = Math.Max(unionRect.Right, rect.Right);
+            unionRect.Bottom = Math.Max(unionRect.Bottom, rect.Bottom);
+        }
+        long width = (long)unionRect.Right - unionRect.Left, height = (long)unionRect.Bottom - unionRect.Top;
+        if (width is <= 0 or > int.MaxValue / 4 || height is <= 0 or > int.MaxValue)
+            return false;
+        frame = new FrameInfo((int)width, (int)height, (int)width * 4, DateTime.UtcNow.Ticks,
+            mainRect.Left - unionRect.Left, mainRect.Top - unionRect.Top);
+        return frame.TryGetByteCount(capacity, out _);
+    }
+
+    private static bool Overlay(nint canvas, WindowEnumerator.Rect unionRect, nint hwnd, WindowEnumerator.Rect rect, int pid)
+    {
+        if (!WindowEnumerator.IsWindowAlive(hwnd, pid) || !WindowEnumerator.TryGetVisibleBounds(hwnd, out var current) ||
+            current.Left != rect.Left || current.Top != rect.Top || current.Right != rect.Right || current.Bottom != rect.Bottom)
+            return false;
         var dc = CreateCompatibleDC(0);
-        if (dc == 0) return;
+        if (dc == 0) return false;
         try
         {
             var header = new BitmapInfoHeader { Size = (uint)Marshal.SizeOf<BitmapInfoHeader>(),
                 Width = rect.Width, Height = -rect.Height, Planes = 1, BitCount = 32 };
             var bitmap = CreateDIBSection(dc, ref header, 0, out _, 0, 0);
-            if (bitmap == 0) return;
+            if (bitmap == 0) return false;
             try
             {
                 var old = SelectObject(dc, bitmap);
-                if (old == 0 || old == -1) return;
+                if (old == 0 || old == -1) return false;
                 try
                 {
-                    if (PrintWindow(hwnd, dc, RenderFullContent) && WindowEnumerator.IsSameProcess(hwnd, pid))
-                        BitBlt(canvas, x - main.Left, y - main.Top, right - x, bottom - y,
-                            dc, x - rect.Left, y - rect.Top, 0x00CC0020);
+                    return PrintWindow(hwnd, dc, RenderFullContent) && WindowEnumerator.IsWindowAlive(hwnd, pid) &&
+                        BitBlt(canvas, rect.Left - unionRect.Left, rect.Top - unionRect.Top, rect.Width, rect.Height,
+                            dc, 0, 0, 0x00CC0020); // SRCCOPY
                 }
                 finally { SelectObject(dc, old); }
             }
@@ -93,6 +118,7 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture
         finally { DeleteDC(dc); }
     }
 
+    [DllImport("gdi32.dll")] private static extern bool PatBlt(nint dc, int x, int y, int width, int height, uint operation);
     [DllImport("gdi32.dll")] private static extern bool BitBlt(nint dest, int x, int y, int width, int height,
         nint source, int sourceX, int sourceY, uint operation);
 

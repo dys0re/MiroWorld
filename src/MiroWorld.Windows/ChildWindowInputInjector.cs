@@ -15,13 +15,13 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
     private const uint ExtendedKey = 0x0001;
     private const int SwRestore = 9;
 
-    public bool TryActivateWindow(WindowInfo window, out string error) => TryActivate(window, out _, out error);
+    public bool TryActivateWindow(WindowInfo window, out string error) => TryPrepare(window, allowActivation: true, out _, out error);
 
     public bool TrySendInput(WindowInfo window, WindowInputEvent input, out string error)
     {
         if (!input.IsValid())
             return Fail("Invalid input event.", out error);
-        if (!TryActivate(window, out var hwnd, out error))
+        if (!TryPrepare(window, CanInitiateActivation(input.Kind), out var hwnd, out error))
             return false;
 
         List<NativeInput> events = [];
@@ -42,16 +42,14 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
             default:
                 if (!WindowEnumerator.TryGetVisibleBounds(hwnd, out var rect))
                     return Fail("Cannot read the target window bounds.", out error);
-                var point = new Point
-                {
-                    X = rect.Left + ResolveCoordinate(input.X, input.NormX, rect.Width),
-                    Y = rect.Top + ResolveCoordinate(input.Y, input.NormY, rect.Height)
-                };
+                long x = (long)rect.Left + ResolveCoordinate(input.X, input.NormX, rect.Width);
+                long y = (long)rect.Top + ResolveCoordinate(input.Y, input.NormY, rect.Height);
                 int left = GetSystemMetrics(76), top = GetSystemMetrics(77);
                 int width = GetSystemMetrics(78), height = GetSystemMetrics(79);
-                if (point.X < left || (long)point.X >= (long)left + width ||
-                    point.Y < top || (long)point.Y >= (long)top + height)
+                if (x < left || x >= (long)left + width || x > int.MaxValue ||
+                    y < top || y >= (long)top + height || y > int.MaxValue)
                     return Fail("The target point is not on the visible target window.", out error);
+                var point = new Point { X = (int)x, Y = (int)y };
                 var hit = WindowFromPoint(point);
                 if (hit == 0 || !WindowEnumerator.IsSameProcess(hit, window.Pid) ||
                     !WindowFamilyResolver.Resolve(hwnd, window.Pid).Contains(GetAncestor(hit, 2)))
@@ -63,7 +61,7 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
                 break;
         }
         var batch = events.ToArray();
-        if (!StillForeground(hwnd, window.Pid))
+        if (!IsFamilyForeground(hwnd, window.Pid) && !WindowFamilyResolver.HasFamilyMenuOrCapture(hwnd, window.Pid, out _))
             return Fail("Target foreground changed before input could be sent.", out error);
         return SendInput((uint)batch.Length, batch, Marshal.SizeOf<NativeInput>()) == batch.Length
             || Fail($"SendInput did not insert the full batch (Win32 {Marshal.GetLastWin32Error()}).", out error);
@@ -73,13 +71,13 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
     {
         if (width is < 160 or > 3840 || height is < 120 or > 2160)
             return Fail("Window size is out of range.", out error);
-        if (!TryActivate(window, out var hwnd, out error))
+        if (!TryPrepare(window, allowActivation: false, out var hwnd, out error))
             return false;
         return SetWindowPos(hwnd, 0, 0, 0, width, height, 0x0016) // NOMOVE | NOZORDER | NOACTIVATE
             || Fail($"SetWindowPos failed (Win32 {Marshal.GetLastWin32Error()}).", out error);
     }
 
-    private bool TryActivate(WindowInfo window, out nint hwnd, out string error)
+    private bool TryPrepare(WindowInfo window, bool allowActivation, out nint hwnd, out string error)
     {
         hwnd = (nint)window.Hwnd;
         if (parentSessionId <= 0 || sessionId <= 0 || sessionId == parentSessionId || sessionId == WTSGetActiveConsoleSessionId())
@@ -95,8 +93,11 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
             return Fail("Could not verify target window identity.", out error);
         }
         error = string.Empty;
-        if (WindowFamilyResolver.IsInMenuOrCapture(hwnd) || StillForeground(hwnd, window.Pid))
+        if (IsFamilyForeground(hwnd, window.Pid) ||
+            WindowFamilyResolver.HasFamilyMenuOrCapture(hwnd, window.Pid, out var inMenuOrCapture))
             return true;
+        if (!allowActivation || inMenuOrCapture)
+            return Fail("Target window family is not foreground.", out error);
         if (IsIconic(hwnd))
             ShowWindow(hwnd, SwRestore);
 
@@ -122,19 +123,25 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
             if (attachedForeground)
                 AttachThreadInput(curTid, fgTid, false);
         }
-        if (!StillForeground(hwnd, window.Pid))
+        if (!IsFamilyForeground(hwnd, window.Pid))
             return Fail("Could not activate the target window: it is not the verified foreground window.", out error);
         error = string.Empty;
         return true;
     }
 
-    private static bool StillForeground(nint hwnd, int pid) =>
-        WindowEnumerator.IsSameProcess(hwnd, pid) &&
-        (GetForegroundWindow() == hwnd || WindowFamilyResolver.Resolve(hwnd, pid).Contains(GetForegroundWindow()));
+    private static bool IsFamilyForeground(nint hwnd, int pid)
+    {
+        var foreground = GetForegroundWindow();
+        return WindowEnumerator.IsWindowAlive(hwnd, pid) &&
+            (foreground == hwnd || WindowFamilyResolver.Resolve(hwnd, pid).Contains(foreground));
+    }
+
+    internal static bool CanInitiateActivation(InputEventKind kind) =>
+        kind is InputEventKind.MouseDown or InputEventKind.Click or InputEventKind.DoubleClick;
 
     private static bool Fail(string message, out string error) { error = message; return false; }
-    private static int ResolveCoordinate(int? pixel, double? norm, int length) => pixel is { } p
-        ? Math.Clamp(p, 0, length - 1)
+    internal static int ResolveCoordinate(int? pixel, double? norm, int length) => pixel is { } p
+        ? p
         : (int)Math.Round(Math.Clamp(norm ?? 0.5, 0, 1) * (length - 1));
     internal static bool IsOwnedTargetHit(nint targetHwnd, nint rootHwnd, nint rootOwnerHwnd, bool samePid) =>
         samePid && (rootHwnd == targetHwnd || rootOwnerHwnd == targetHwnd);

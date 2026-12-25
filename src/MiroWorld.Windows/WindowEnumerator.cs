@@ -52,6 +52,10 @@ public sealed class WindowEnumerator
             GetWindowRect(hwnd, out bounds) && bounds.Width > 0 && bounds.Height > 0;
     }
 
+    public static bool IsWindowAlive(nint hwnd, int expectedPid) => IsWindow(hwnd) && IsSameProcess(hwnd, expectedPid);
+
+    public static int GetWindowProcessId(nint hwnd) => GetWindowThreadProcessId(hwnd, out var pid) != 0 ? (int)pid : 0;
+
     internal static bool IsSameProcess(nint hwnd, int pid) => GetWindowThreadProcessId(hwnd, out var actual) != 0 && actual == pid;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -64,6 +68,7 @@ public sealed class WindowEnumerator
 
     private delegate bool EnumCallback(nint hwnd, nint state);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumCallback callback, nint state);
+    [DllImport("user32.dll")] private static extern bool IsWindow(nint hwnd);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint hwnd);
     [DllImport("user32.dll")] private static extern bool IsIconic(nint hwnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]

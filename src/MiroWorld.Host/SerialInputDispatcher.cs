@@ -40,6 +40,7 @@ internal sealed class SerialInputDispatcher(Func<WindowInputEvent, CancellationT
                 input = first.Value;
                 pending.RemoveFirst();
             }
+            if (token.IsCancellationRequested) return;
             try { await send(input, token); }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
             catch (Exception ex) { System.Diagnostics.Trace.TraceError(ex.ToString()); }

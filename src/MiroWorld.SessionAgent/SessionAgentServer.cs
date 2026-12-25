@@ -35,7 +35,7 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         RpcAction.Handshake => RpcResponse.Ok(request.Id, identity),
         RpcAction.Heartbeat => RpcResponse.Ok(request.Id, new HeartbeatResult(DateTimeOffset.UtcNow, identity.SessionId)),
         RpcAction.LaunchApp => Launch(request),
-        RpcAction.ListWindows => RpcResponse.Ok(request.Id, new ListWindowsResult(EnumerateAndReconcile())),
+        RpcAction.ListWindows => RpcResponse.Ok(request.Id, new ListWindowsResult(EnumerateAndReconcile(), projections.Keys.ToArray())),
         RpcAction.StartProjection => StartProjection(request),
         RpcAction.StopProjection => request.Hwnd is > 0 and var hwnd
             ? RpcResponse.Ok(request.Id, new StopProjectionResult(hwnd, StopProjection(hwnd)))
@@ -59,10 +59,12 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         var live = new Dictionary<long, int>(windows.Count);
         foreach (var window in windows)
             live[window.Hwnd] = window.Pid;
-        ownership.ReconcileLiveWindows(live);
+        // Missing from the visible enumeration does not mean the HWND was destroyed.
+        ownership.ReconcileLiveWindows(live, (hwnd, pid) => WindowEnumerator.IsWindowAlive((nint)hwnd, pid));
         foreach (var (hwnd, projection) in projections)
         {
-            if (!live.TryGetValue(hwnd, out var pid) || pid != projection.Window.Pid)
+            if ((!live.TryGetValue(hwnd, out var pid) || pid != projection.Window.Pid) &&
+                !WindowEnumerator.IsWindowAlive((nint)hwnd, projection.Window.Pid))
                 StopProjection(hwnd);
         }
         return windows;
@@ -128,11 +130,17 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         }
     }
 
-    private static RpcResponse WindowNotFound(RpcRequest request) => request.Hwnd is > 0
-        ? RpcResponse.Reject(request.Id, request.Action != RpcAction.GetWindowIcon && request.Hwnd <= uint.MaxValue
-            ? "WINDOW_GONE: Target window is no longer visible or has closed."
-            : "NOT_FOUND: HWND is not a visible top-level window in this session.")
-        : RpcResponse.Reject(request.Id, "INVALID: A positive HWND is required.");
+    private static RpcResponse WindowNotFound(RpcRequest request)
+    {
+        if (request.Hwnd is not (> 0 and var hwnd))
+            return RpcResponse.Reject(request.Id, "INVALID: A positive HWND is required.");
+        if (hwnd > uint.MaxValue)
+            return RpcResponse.Reject(request.Id, "NOT_FOUND: HWND is outside the supported range.");
+        var expectedPid = request.TargetPid ?? WindowEnumerator.GetWindowProcessId((nint)hwnd);
+        return RpcResponse.Reject(request.Id, WindowEnumerator.IsWindowAlive((nint)hwnd, expectedPid)
+            ? "WINDOW_HIDDEN: Target window is temporarily unavailable (hidden or minimized)."
+            : "WINDOW_GONE: Target window has closed or changed process.");
+    }
 
     private RpcResponse StartProjection(RpcRequest request)
     {
@@ -148,10 +156,10 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         var limit = SharedMemoryFrameChannel.MaxCapacityBytes;
         if (window.Width <= 0 || window.Height <= 0 || window.Width > limit / 4 / window.Height)
             return RpcResponse.Reject(request.Id, "Window exceeds frame capacity.");
-        var bytes = Math.Max(32 * 1024 * 1024, window.Width * window.Height * 4); // Allow common resizes up to 4K UHD.
+        // Reserve headroom for both resizes and popup bounds outside the original window.
         try
         {
-            var projection = new ProjectionSession(window, SharedMemoryFrameChannel.CreateWriter(bytes), frameCapture);
+            var projection = new ProjectionSession(window, SharedMemoryFrameChannel.CreateWriter(limit), frameCapture);
             projections[window.Hwnd] = projection; // Only the serial RPC loop mutates the table.
             return RpcResponse.Ok(request.Id, projection.Result);
         }

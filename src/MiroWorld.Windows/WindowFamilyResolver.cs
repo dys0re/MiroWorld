@@ -5,7 +5,7 @@ namespace MiroWorld.Windows;
 
 internal static class WindowFamilyResolver
 {
-    private const uint MenuFlags = 0x4 | 0x10;
+    private const uint MenuFlags = 0x4 | 0x8 | 0x10;
 
     internal static bool IsFamilyMember(nint root, int pid, uint tid, nint candidate, int candidatePid,
         uint candidateTid, bool owned, string className, bool threadBelongs = true) =>
@@ -13,10 +13,20 @@ internal static class WindowFamilyResolver
         (candidate == root || owned || (threadBelongs && tid != 0 && candidateTid == tid &&
             className is "#32768" or "ComboLBox"));
 
-    internal static bool IsInMenuOrCapture(nint targetHwnd)
+    internal static bool HasFamilyMenuOrCapture(nint root, int pid, out bool inMenuOrCapture)
     {
-        var tid = GetWindowThreadProcessId(targetHwnd, out _);
-        return TryInfo(tid, out var info) && ((info.Flags & MenuFlags) != 0 || info.Capture != 0);
+        inMenuOrCapture = false;
+        var family = Resolve(root, pid);
+        var threads = family.Append(root).Select(hwnd => GetWindowThreadProcessId(hwnd, out _)).Distinct();
+        foreach (var tid in threads)
+        {
+            if (!TryInfo(tid, out var info) || ((info.Flags & MenuFlags) == 0 && info.Capture == 0)) continue;
+            inMenuOrCapture = true;
+            if ((info.Capture != 0 && family.Contains(GetAncestor(info.Capture, 2))) ||
+                ((info.Flags & MenuFlags) != 0 && family.Contains(GetAncestor(info.MenuOwner != 0 ? info.MenuOwner : info.Active, 2))))
+                return true;
+        }
+        return false;
     }
 
     private static bool TryInfo(uint tid, out GuiInfo info)
@@ -45,7 +55,11 @@ internal static class WindowFamilyResolver
         var name = new StringBuilder(256);
         EnumWindows((hwnd, state) =>
         {
-            if (hwnd == root) return true;
+            if (hwnd == root)
+            {
+                family.Add(hwnd);
+                return true;
+            }
             var thread = GetWindowThreadProcessId(hwnd, out var process);
             if (process != pid || !WindowEnumerator.TryGetVisibleBounds(hwnd, out _)) return true;
             var owner = GetWindow(hwnd, 4);
@@ -57,7 +71,6 @@ internal static class WindowFamilyResolver
             return true;
         }, 0);
         family.Reverse();
-        family.Insert(0, root);
         return family;
     }
 
