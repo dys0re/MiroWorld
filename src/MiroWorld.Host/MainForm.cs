@@ -1,0 +1,416 @@
+using System.ComponentModel;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32;
+using MiroWorld.Core;
+using MiroWorld.Windows;
+
+namespace MiroWorld.Host;
+
+internal sealed class MainForm : Form
+{
+    private const string RunOnceKey = @"Software\Microsoft\Windows\CurrentVersion\RunOnce";
+    private readonly WtsChildSessionService wts = new();
+    private readonly WorkspaceStateMachine workspace = new();
+    private readonly CancellationTokenSource lifetime = new();
+    private readonly System.Windows.Forms.Timer connectionTimeout = new() { Interval = 45000 };
+    private readonly int parentSession = WtsChildSessionService.CurrentSessionId;
+    private readonly string userSid = WtsChildSessionService.CurrentUser.Value;
+    private readonly string agentPath = Path.Combine(AppContext.BaseDirectory, "MiroWorld.SessionAgent.exe");
+    private readonly Panel viewport = new() { Dock = DockStyle.Fill, BackColor = Color.Black };
+    private readonly Label childStatus = new() { AutoSize = true, Padding = new Padding(0, 8, 5, 0) };
+    private readonly Label diagnostics = new() { AutoSize = true, Padding = new Padding(5) };
+    private readonly TextBox log = new() { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true,
+        ScrollBars = ScrollBars.Vertical, WordWrap = false, TabStop = false };
+    private readonly Button enable = new() { Text = "Enable Child Session (UAC)", AutoSize = true };
+    private readonly Button connect = new() { Text = "Connect", AutoSize = true };
+    private readonly Button reconnect = new() { Text = "Disconnect / Reconnect", AutoSize = true };
+    private readonly Button mode = new() { AutoSize = true };
+    private readonly Button handshake = new() { Text = "Start Agent / Handshake", AutoSize = true };
+    private readonly Button heartbeat = new() { Text = "Heartbeat", AutoSize = true };
+    private readonly Button notepad = new() { Text = "Launch Notepad (RPC)", AutoSize = true };
+    private readonly Button shutdown = new() { Text = "Shutdown Agent", AutoSize = true };
+    private readonly Button copyCommand = new() { Text = "Copy Agent Command", AutoSize = true };
+    private RdpChildSessionHost? view;
+    private HandshakeResult? agent;
+    private int? childSession;
+    private bool? enabled;
+    private bool busy;
+    private bool disconnecting;
+    private bool agentRunOnceRegistered;
+    private CancellationTokenSource? connection;
+
+    public MainForm()
+    {
+        Text = "MiroWorld - M1 Child Session";
+        Size = new Size(1120, 780);
+        MinimumSize = new Size(680, 480);
+        var toolbar = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(4) };
+        toolbar.Controls.AddRange([childStatus, enable, connect, reconnect, mode, handshake, heartbeat, notepad, shutdown, copyCommand]);
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 155));
+        layout.Controls.Add(toolbar, 0, 0);
+        layout.Controls.Add(viewport, 0, 1);
+        layout.Controls.Add(diagnostics, 0, 2);
+        layout.Controls.Add(log, 0, 3);
+        Controls.Add(layout);
+
+        Shown += (_, _) => RefreshWts();
+        enable.Click += async (_, _) => await RunUiAsync(async () =>
+        {
+            try { await wts.EnableChildSessionsWithUac(); }
+            finally { if (!IsDisposed) RefreshWts(); }
+        });
+        connect.Click += (_, _) => ConnectSession(reconnecting: false);
+        reconnect.Click += (_, _) =>
+        {
+            if (workspace.IsConnected || workspace.State == WorkspaceState.Connecting)
+                DisconnectSession();
+            else
+                ConnectSession(reconnecting: true);
+        };
+        mode.Click += (_, _) =>
+        {
+            var interactive = workspace.State == WorkspaceState.ConnectedReadOnly;
+            if (!view!.SetInteractive(interactive))
+            {
+                Log("Failed to switch to Read-Only mode: native RDP focus did not leave the ActiveX subtree.");
+                UpdateUi();
+                return;
+            }
+            workspace.SetInteractive(interactive);
+            if (interactive)
+                view.Focus();
+            UpdateUi();
+        };
+        handshake.Click += async (_, _) => await RunUiAsync(HandshakeAsync);
+        heartbeat.Click += async (_, _) => await RunUiAsync(() => CallAgentAsync(RpcAction.Heartbeat));
+        notepad.Click += async (_, _) => await RunUiAsync(() => CallAgentAsync(RpcAction.LaunchApp, "notepad"));
+        shutdown.Click += async (_, _) => await RunUiAsync(() => CallAgentAsync(RpcAction.Shutdown));
+        copyCommand.Click += async (_, _) => await RunUiAsync(() =>
+        {
+            Clipboard.SetText(AgentCommand);
+            Log("Copied the command for manual startup. Child clipboard redirection stays disabled.");
+            return Task.CompletedTask;
+        });
+        connectionTimeout.Tick += (_, _) => Fault(disconnecting ? "RDP disconnect timed out." : "Child logon timed out.");
+        UpdateUi();
+    }
+
+    private string RunOnceValue => $"MiroWorldSessionAgent-{workspace.AgentPipeName}";
+    private string AgentCommand => $"\"{agentPath}\" --pipe {workspace.AgentPipeName} --parent-session {parentSession.ToString(CultureInfo.InvariantCulture)}";
+
+    private void RegisterAgentRunOnce()
+    {
+        var command = $"{AgentCommand} --only-if-not-session {parentSession.ToString(CultureInfo.InvariantCulture)}";
+        if (command.Length > 260)
+        {
+            Log("Agent RunOnce fallback unavailable: command exceeds the 260-character limit.");
+            return;
+        }
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(RunOnceKey);
+            key.SetValue(RunOnceValue, command, RegistryValueKind.String);
+            agentRunOnceRegistered = true;
+            Log("Registered the same-user RunOnce fallback for Windows logon.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            Log($"Could not register the Agent RunOnce fallback: {ex.Message}");
+        }
+    }
+
+    private void ClearAgentRunOnce()
+    {
+        if (!agentRunOnceRegistered)
+            return;
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RunOnceKey, writable: true);
+            key?.DeleteValue(RunOnceValue, throwOnMissingValue: false);
+            agentRunOnceRegistered = false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            Log($"Could not clear the Agent RunOnce fallback: {ex.Message}");
+        }
+    }
+
+    private void RefreshWts()
+    {
+        try { enabled = wts.IsEnabled(); }
+        catch (Exception ex) when (IsOperational(ex)) { enabled = null; Log($"WTS status: {ex.Message}"); }
+        try { childSession = enabled == true ? wts.GetChildSessionId() : null; }
+        catch (Exception ex) when (IsOperational(ex)) { childSession = null; Log($"WTS child session ID: {ex.Message}"); }
+        UpdateUi();
+    }
+
+    private RdpChildSessionHost CreateView()
+    {
+        foreach (var clsid in RdpChildSessionHost.ProbeRegisteredClasses())
+        {
+            var candidate = new RdpChildSessionHost(clsid) { Dock = DockStyle.Fill, FallbackFocusTarget = log };
+            try
+            {
+                var init = (ISupportInitialize)candidate;
+                init.BeginInit();
+                viewport.Controls.Add(candidate);
+                init.EndInit();
+                candidate.EnsureAvailable();
+                candidate.Diagnostic += message => { if (view == candidate) Log(message); };
+                candidate.LoginCompleted += () =>
+                {
+                    if (view != candidate || disconnecting || workspace.State != WorkspaceState.Connecting)
+                        return;
+                    connectionTimeout.Stop();
+                    workspace.ConfirmConnected();
+                    RefreshWts();
+                    Log($"Child login complete (read-only). Successful reconnects: {workspace.ReconnectCount}.");
+                };
+                candidate.SessionDisconnected += reason =>
+                {
+                    if (view != candidate)
+                        return;
+                    var wasRequested = disconnecting;
+                    ResetConnection();
+                    if (workspace.State != WorkspaceState.Disconnected)
+                    {
+                        if (!wasRequested && workspace.State == WorkspaceState.Connecting)
+                            workspace.Fail();
+                        else
+                            workspace.Disconnect();
+                    }
+                    Log($"RDP disconnected (reason {reason}).");
+                    RefreshWts();
+                };
+                candidate.FatalError += code => { if (view == candidate) Fault($"RDP fatal error: {code}."); };
+                Log($"ActiveX class: {candidate.ClassId:B}.");
+                return candidate;
+            }
+            catch (Exception ex) when (IsOperational(ex))
+            {
+                candidate.Dispose();
+                Log($"ActiveX {clsid:B} unavailable: {ex.Message}");
+            }
+        }
+        throw new InvalidOperationException("No supported x64 RDP ActiveX control could be activated.");
+    }
+
+    private void ConnectSession(bool reconnecting)
+    {
+        RefreshWts();
+        if (enabled != true)
+            return;
+        workspace.BeginConnect();
+        connection = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        UpdateUi();
+        try
+        {
+            view ??= CreateView();
+            if (File.Exists(agentPath))
+            {
+                view.SetInitialProgram(AgentCommand, AppContext.BaseDirectory);
+                RegisterAgentRunOnce();
+            }
+            else
+            {
+                view.SetInitialProgram(null, null);
+                Log($"Missing agent executable: {agentPath}");
+            }
+            if (reconnecting)
+                view.Reconnect();
+            else
+                view.Connect();
+            connectionTimeout.Start();
+            Log($"Frame-buffer redirection: {FrameBufferStatus}.");
+        }
+        catch (Exception ex) when (IsOperational(ex)) { Fault($"RDP connection failed: {ex.Message}"); }
+        UpdateUi();
+    }
+
+    private void DisconnectSession()
+    {
+        disconnecting = true;
+        ClearAgentRunOnce();
+        connection?.Cancel();
+        agent = null;
+        UpdateUi();
+        try
+        {
+            if (workspace.IsConnected)
+                workspace.SetInteractive(false);
+            view!.Disconnect();
+            connectionTimeout.Stop();
+            connectionTimeout.Start();
+        }
+        catch (Exception ex) when (IsOperational(ex)) { Fault($"RDP disconnect failed: {ex.Message}"); }
+        UpdateUi();
+    }
+
+    private void ResetConnection()
+    {
+        ClearAgentRunOnce();
+        connectionTimeout.Stop();
+        connection?.Cancel();
+        connection?.Dispose();
+        connection = null;
+        agent = null;
+        disconnecting = false;
+    }
+
+    private void Fault(string message)
+    {
+        ResetConnection();
+        if (workspace.IsConnected || workspace.State == WorkspaceState.Connecting)
+            workspace.Fail();
+        var failed = view;
+        view = null;
+        try { failed?.Dispose(); }
+        catch (Exception ex) when (IsOperational(ex)) { Log($"ActiveX cleanup: {ex.Message}"); }
+        Log(message);
+        RefreshWts();
+    }
+
+    private async Task HandshakeAsync()
+    {
+        agent = null;
+        RefreshWts();
+        var expected = RequireChildSession();
+        var token = connection!.Token;
+        var client = new NamedPipeRpcClient(workspace.AgentPipeName, expected);
+        Log("Probing the workspace pipe for a running Agent (including one retained across reconnect); this does not start a process.");
+        try
+        {
+            var (response, pid) = await client.SendAsync(RpcRequest.Create(RpcAction.Handshake), TimeSpan.FromSeconds(6), token);
+            token.ThrowIfCancellationRequested();
+            var identity = response.ReadResult<HandshakeResult>();
+            if (identity.SessionId != expected || identity.Pid != pid || identity.UserSid != userSid ||
+                string.IsNullOrWhiteSpace(identity.Version))
+                throw new UnauthorizedAccessException("Agent PID, session or User SID verification failed.");
+            agent = identity;
+            ClearAgentRunOnce();
+            Log($"Handshake: PID {identity.Pid}, session {identity.SessionId}, User SID matches, version {identity.Version}.");
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            Log(agentRunOnceRegistered
+                ? "Agent probe timed out. The RunOnce fallback only runs at Windows logon, not on a plain reconnect."
+                : "Agent probe timed out. No RunOnce fallback is registered.");
+            Log("Manual fallback: take over and run this command in the child desktop, then retry Handshake:");
+            Log(AgentCommand);
+        }
+    }
+
+    private async Task CallAgentAsync(RpcAction action, string? key = null)
+    {
+        var verified = agent ?? throw new InvalidOperationException("Handshake first.");
+        var token = connection!.Token;
+        try
+        {
+            var expected = RequireChildSession();
+            if (expected != verified.SessionId)
+                throw new UnauthorizedAccessException("Child session changed; perform a new handshake.");
+            var client = new NamedPipeRpcClient(workspace.AgentPipeName, expected, verified.Pid);
+            var (response, _) = await client.SendAsync(RpcRequest.Create(action, key), TimeSpan.FromSeconds(6), token);
+            token.ThrowIfCancellationRequested();
+            if (!response.Success)
+            {
+                Log($"{action} rejected: {response.Error}");
+                return;
+            }
+            switch (action)
+            {
+                case RpcAction.Heartbeat:
+                    var beat = response.ReadResult<HeartbeatResult>();
+                    if (beat.SessionId != expected)
+                        throw new InvalidDataException("Heartbeat session mismatch.");
+                    Log($"Heartbeat: {beat.TimestampUtc:O}, session {beat.SessionId}.");
+                    break;
+                case RpcAction.LaunchApp:
+                    Log($"LaunchApp ({key}): PID {response.ReadResult<LaunchAppResult>().Pid}, child session {expected}.");
+                    break;
+                case RpcAction.Shutdown:
+                    if (!response.ReadResult<ShutdownResult>().Accepted)
+                        throw new InvalidDataException("Agent did not accept shutdown.");
+                    agent = null;
+                    Log("Agent shutdown acknowledged.");
+                    break;
+            }
+        }
+        catch { agent = null; throw; }
+    }
+
+    private int RequireChildSession()
+    {
+        var actual = wts.GetChildSessionId();
+        if (actual is null || actual <= 0 || actual == parentSession)
+            throw new InvalidOperationException("WTS has not reported a distinct child session.");
+        childSession = actual;
+        return actual.Value;
+    }
+
+    private async Task RunUiAsync(Func<Task> action)
+    {
+        busy = true;
+        UpdateUi();
+        try { await action(); }
+        catch (OperationCanceledException) { Log("RPC canceled or timed out."); }
+        catch (Exception ex) when (IsOperational(ex)) { Log(ex.Message); }
+        finally { busy = false; if (!IsDisposed) UpdateUi(); }
+    }
+
+    private static bool IsOperational(Exception ex) => ex is ExternalException or InvalidOperationException
+        or IOException or UnauthorizedAccessException or System.Text.Json.JsonException
+        or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException;
+
+    private string FrameBufferStatus => view?.FrameBufferRedirectionSupported switch
+    {
+        true => "setting accepted", false => "unsupported (fallback)", _ => "not probed"
+    };
+
+    private void UpdateUi()
+    {
+        var connected = workspace.IsConnected && !disconnecting;
+        enable.Enabled = enabled == false && !busy;
+        connect.Enabled = enabled == true && (workspace.State is WorkspaceState.Disconnected or WorkspaceState.Faulted) && !busy;
+        reconnect.Enabled = enabled == true && !disconnecting && (workspace.State == WorkspaceState.Connecting || connected ||
+            ((workspace.State is WorkspaceState.Disconnected or WorkspaceState.Faulted) && !busy));
+        mode.Enabled = connected;
+        mode.Text = workspace.State == WorkspaceState.ConnectedInteractive ? "Mode: Take Over / Release" : "Mode: Read-Only / Take Over";
+        handshake.Enabled = connected && !busy;
+        heartbeat.Enabled = notepad.Enabled = shutdown.Enabled = connected && agent is not null && !busy;
+        copyCommand.Enabled = connected && !busy;
+        childStatus.Text = $"Child Session: {(enabled is true ? "Enabled" : enabled is false ? "Disabled" : "Unknown")}";
+        diagnostics.Text = $"Parent Session ID: {parentSession}   Child Session ID: {childSession?.ToString() ?? "-"}   " +
+            $"User SID: {(agent is null ? "not verified" : "match")}   State: {workspace.State}   " +
+            $"Input: {(view?.IsInteractive == true ? "Interactive" : "Read-Only")}   Reconnects: {workspace.ReconnectCount}\r\n" +
+            $"EnableFrameBufferRedirection: {FrameBufferStatus}";
+    }
+
+    private void Log(string message)
+    {
+        if (IsDisposed || Disposing)
+            return;
+        if (log.TextLength > 40000)
+            log.Clear();
+        log.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}{Environment.NewLine}");
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && !lifetime.IsCancellationRequested)
+        {
+            lifetime.Cancel();
+            ResetConnection();
+            connectionTimeout.Dispose();
+            lifetime.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}

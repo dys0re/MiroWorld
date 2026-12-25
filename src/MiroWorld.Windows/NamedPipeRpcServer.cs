@@ -1,0 +1,55 @@
+using System.IO;
+using System.Text.Json;
+using MiroWorld.Core;
+
+namespace MiroWorld.Windows;
+
+public sealed class NamedPipeRpcServer(string pipeName, int parentSessionId, ISessionValidator sessionValidator)
+{
+    public async Task RunAsync(Func<RpcRequest, RpcResponse> dispatch, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(dispatch);
+        using var pipe = ChildSessionPipeSecurity.CreateServer(pipeName);
+        while (true)
+        {
+            await pipe.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
+            var shutdownPending = false;
+            try
+            {
+                if (!sessionValidator.IsAllowed(pipe, parentSessionId))
+                    continue;
+
+                while (true)
+                {
+                    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    deadline.CancelAfter(TimeSpan.FromSeconds(10));
+                    var request = await RpcMessages.ReadAsync<RpcRequest>(pipe, deadline.Token).ConfigureAwait(false);
+                    if (request is null)
+                        break;
+                    var response = request.Id == Guid.Empty || (request.Action != RpcAction.LaunchApp && request.AppKey is not null)
+                        ? RpcResponse.Reject(request.Id, "Invalid request fields.")
+                        : dispatch(request);
+                    await RpcMessages.WriteAsync(pipe, response, deadline.Token).ConfigureAwait(false);
+                    if (request.Action == RpcAction.Shutdown && response.Success)
+                    {
+                        shutdownPending = true;
+                        // Keep the response available until the client closes, but never wait indefinitely.
+                        try { await pipe.ReadAsync(new byte[1], deadline.Token).ConfigureAwait(false); }
+                        catch (Exception ex) when (ex is IOException or OperationCanceledException) { }
+                        return;
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { /* Idle or stalled client. */ }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException)
+            {
+                // Truncated or malformed frames are not recoverable on this connection.
+            }
+            finally
+            {
+                if (!shutdownPending)
+                    pipe.Disconnect();
+            }
+        }
+    }
+}
