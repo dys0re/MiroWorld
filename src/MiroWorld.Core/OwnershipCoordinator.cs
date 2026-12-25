@@ -1,4 +1,4 @@
-﻿namespace MiroWorld.Core;
+namespace MiroWorld.Core;
 
 public enum OwnerRole { Agent, Human }
 
@@ -19,6 +19,25 @@ public sealed class OwnershipCoordinator
             if (!applications.TryGetValue(hwnd, out var lease))
                 return null;
             return expectedPid is { } pid && lease.Pid != pid ? null : lease;
+        }
+    }
+
+    public bool CanExecuteInput(long hwnd, int pid, OwnerRole actor, out string reason)
+    {
+        lock (gate)
+        {
+            var humanWindow = applications.TryGetValue(hwnd, out var lease) && lease.Pid == pid && lease.Owner == OwnerRole.Human;
+            var humanInput = globalHumanTakeover || input?.Holder == OwnerRole.Human;
+            reason = actor switch
+            {
+                OwnerRole.Human when !humanWindow => "The target window is not leased to Human.",
+                OwnerRole.Human when !humanInput => "Human does not hold the input lease.",
+                OwnerRole.Agent when humanInput => "Human holds the input lease.",
+                OwnerRole.Agent when humanWindow => "The target window is leased to Human.",
+                OwnerRole.Human or OwnerRole.Agent => string.Empty,
+                _ => "Invalid actor."
+            };
+            return reason.Length == 0;
         }
     }
 

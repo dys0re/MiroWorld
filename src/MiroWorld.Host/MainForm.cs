@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -44,11 +45,11 @@ internal sealed partial class MainForm : Form
 
     public MainForm()
     {
-        Text = "MiroWorld - M2 Window Projection";
+        Text = "MiroWorld - M3 Unity";
         Size = new Size(1120, 780);
         MinimumSize = new Size(680, 480);
         var toolbar = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(4) };
-        toolbar.Controls.AddRange([childStatus, enable, connect, reconnect, resetChild, mode, handshake, heartbeat, notepad, shutdown, copyCommand, taskViewButton]);
+        toolbar.Controls.AddRange([childStatus, enable, connect, reconnect, resetChild, mode, handshake, heartbeat, notepad, shutdown, copyCommand, taskViewButton, hideToTray]);
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -57,7 +58,9 @@ internal sealed partial class MainForm : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 155));
         layout.Controls.Add(toolbar, 0, 0);
         layout.Controls.Add(viewport, 0, 1);
-        layout.Controls.Add(diagnostics, 0, 2);
+        var diagnosticBar = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
+        diagnosticBar.Controls.AddRange([diagnostics, copyCuaToken]);
+        layout.Controls.Add(diagnosticBar, 0, 2);
         layout.Controls.Add(log, 0, 3);
         Controls.Add(layout);
 
@@ -65,6 +68,7 @@ internal sealed partial class MainForm : Form
         {
             RefreshWts();
             hotkey = new GlobalHotkeyManager(ToggleTaskView, Log);
+            StartUnityServices();
         };
         taskViewButton.Click += (_, _) => ToggleTaskView();
         keepAlive.Tick += async (_, _) => await KeepAgentAliveAsync();
@@ -171,7 +175,7 @@ internal sealed partial class MainForm : Form
                         workspace.ConfirmConnected();
                         Log($"Reattached to existing child session {childSession} (read-only). Successful reconnects: {workspace.ReconnectCount}.");
                         UpdateUi();
-                        _ = RunUiAsync(HandshakeAsync);
+                        _ = RunUiAsync(AutoHandshakeAsync);
                     }
                 };
                 candidate.LoginCompleted += () =>
@@ -184,7 +188,7 @@ internal sealed partial class MainForm : Form
                         workspace.ConfirmConnected();
                         RefreshWts();
                         Log($"Child login complete (read-only). Successful reconnects: {workspace.ReconnectCount}.");
-                        _ = RunUiAsync(HandshakeAsync);
+                        _ = RunUiAsync(AutoHandshakeAsync);
                     }
                     else
                     {
@@ -295,7 +299,62 @@ internal sealed partial class MainForm : Form
         RefreshWts();
     }
 
+    private async Task AutoHandshakeAsync()
+    {
+        if (connection is not { } active)
+            return;
+        var disconnected = active.Token;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(disconnected);
+        deadline.CancelAfter(TimeSpan.FromSeconds(20));
+        var interval = TimeSpan.FromMilliseconds(1500);
+        Log("Waiting up to 20 seconds for the child Agent pipe.");
+        try
+        {
+            while (!deadline.IsCancellationRequested && agentConnection is null)
+            {
+                var started = Stopwatch.GetTimestamp();
+                using var attempt = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+                attempt.CancelAfter(interval);
+                try
+                {
+                    if (wts.GetChildSessionId() is > 0)
+                    {
+                        await ProbeHandshakeAsync(attempt.Token);
+                        return;
+                    }
+                }
+                catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { }
+                catch (IOException) when (agentConnection is null) { }
+                var remaining = interval - Stopwatch.GetElapsedTime(started);
+                if (remaining > TimeSpan.Zero)
+                    await Task.Delay(remaining, deadline.Token);
+            }
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
+        if (!disconnected.IsCancellationRequested && agentConnection is null)
+            LogHandshakeFallback();
+    }
+
     private async Task HandshakeAsync()
+    {
+        if (connection is not { } active)
+            return;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(active.Token);
+        deadline.CancelAfter(RpcTimeout);
+        try { await ProbeHandshakeAsync(deadline.Token); }
+        catch (OperationCanceledException) when (!active.IsCancellationRequested) { LogHandshakeFallback(); }
+    }
+
+    private void LogHandshakeFallback()
+    {
+        Log(agentRunOnceRegistered
+            ? "Agent probe timed out. The RunOnce fallback only runs at Windows logon, not on a plain reconnect."
+            : "Agent probe timed out. No RunOnce fallback is registered.");
+        Log("Manual fallback: take over and run this command in the child desktop, then retry Handshake:");
+        Log(AgentCommand);
+    }
+
+    private async Task ProbeHandshakeAsync(CancellationToken token)
     {
         if (agentConnection is not null)
         {
@@ -304,9 +363,7 @@ internal sealed partial class MainForm : Form
         }
         RefreshWts();
         var expected = RequireChildSession();
-        var token = connection!.Token;
         var client = new NamedPipeRpcClient(workspace.AgentPipeName, expected);
-        Log("Probing the workspace pipe for a running Agent; this does not start a process.");
         NamedPipeRpcConnection? pending = null;
         try
         {
@@ -326,14 +383,7 @@ internal sealed partial class MainForm : Form
             if (workspace.State == WorkspaceState.ConnectedInteractive)
                 await SyncInputOwnerAsync(OwnerRole.Human);
         }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
-        {
-            Log(agentRunOnceRegistered
-                ? "Agent probe timed out. The RunOnce fallback only runs at Windows logon, not on a plain reconnect."
-                : "Agent probe timed out. No RunOnce fallback is registered.");
-            Log("Manual fallback: take over and run this command in the child desktop, then retry Handshake:");
-            Log(AgentCommand);
-        }
+
         finally { pending?.Dispose(); }
     }
 
@@ -389,7 +439,7 @@ internal sealed partial class MainForm : Form
 
     private string FrameBufferStatus => view?.FrameBufferRedirectionSupported switch
     {
-        true => "setting accepted", false => "unsupported (fallback)", _ => "not probed"
+        true => "setting accepted", false => "unsupported (fallback)", _ => "disabled (default)"
     };
 
     private void UpdateUi()
@@ -409,7 +459,7 @@ internal sealed partial class MainForm : Form
         diagnostics.Text = $"Parent Session ID: {parentSession}   Child Session ID: {childSession?.ToString() ?? "-"}   " +
             $"User SID: {(agent is null ? "not verified" : "match")}   State: {workspace.State}   " +
             $"Input: {(view?.IsInteractive == true ? "Interactive" : "Read-Only")}   Reconnects: {workspace.ReconnectCount}\r\n" +
-            $"EnableFrameBufferRedirection: {FrameBufferStatus}";
+            $"EnableFrameBufferRedirection: {FrameBufferStatus}   CUA: {cua?.Address.AbsoluteUri ?? "unavailable"}";
     }
 
     private void Log(string message)
@@ -430,6 +480,7 @@ internal sealed partial class MainForm : Form
             catch (Exception ex) when (IsOperational(ex)) { }
             ResetConnection();
             hotkey?.Dispose();
+            StopUnityServices();
             keepAlive.Dispose();
             connectionTimeout.Dispose();
             lifetime.Dispose();

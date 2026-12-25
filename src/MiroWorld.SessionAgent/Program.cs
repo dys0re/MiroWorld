@@ -1,6 +1,7 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using MiroWorld.Core;
 using MiroWorld.Windows;
 
@@ -20,6 +21,8 @@ internal static class Program
 
         try
         {
+            // Keep window bounds, hit tests and virtual-screen coordinates in the same DPI space.
+            _ = SetProcessDpiAwarenessContext(-4); // PER_MONITOR_AWARE_V2
             await new SessionAgentServer(pipeName, parentSession, new NamedPipeSessionValidator()).RunAsync();
             return 0;
         }
@@ -29,6 +32,8 @@ internal static class Program
             return 1;
         }
     }
+
+    [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(nint context);
 
     private static bool TryParse(string[] args, out string pipe, out int parent, out int? excludedSession)
     {

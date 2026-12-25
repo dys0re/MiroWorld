@@ -1,0 +1,158 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using MiroWorld.Core;
+
+namespace MiroWorld.Windows;
+
+// Only the child agent constructs this injector. The host verifies the WTS child
+// session and the pipe peer before it can submit any of these operations.
+public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInputInjector
+{
+    private readonly int sessionId = WtsChildSessionService.CurrentSessionId;
+    private const uint MouseMoveAbsolute = 0xC001; // MOVE | VIRTUALDESK | ABSOLUTE
+    private const uint KeyUp = 0x0002;
+    private const uint Unicode = 0x0004;
+    private const uint ExtendedKey = 0x0001;
+
+    public bool TrySendInput(WindowInfo window, WindowInputEvent input, out string error)
+    {
+        if (!input.IsValid())
+            return Fail("Invalid input event.", out error);
+        if (!TryActivate(window, out var hwnd, out error))
+            return false;
+
+        List<NativeInput> events = [];
+        switch (input.Kind)
+        {
+            case InputEventKind.KeyDown:
+            case InputEventKind.KeyUp:
+                var extended = input.VirtualKey is >= 0x21 and <= 0x2E or 0x6F or 0x90 or 0xA3 or 0xA5 or 0x5B or 0x5C or 0x5D;
+                events.Add(Key(input.VirtualKey, 0, (extended ? ExtendedKey : 0) | (input.Kind == InputEventKind.KeyUp ? KeyUp : 0)));
+                break;
+            case InputEventKind.TextInput:
+                foreach (var codeUnit in input.Text!)
+                {
+                    events.Add(Key(0, codeUnit, Unicode));
+                    events.Add(Key(0, codeUnit, Unicode | KeyUp));
+                }
+                break;
+            default:
+                if (!WindowEnumerator.TryGetVisibleBounds(hwnd, out var rect))
+                    return Fail("Cannot read the target window bounds.", out error);
+                var point = new Point
+                {
+                    X = rect.Left + ResolveCoordinate(input.X, input.NormX, rect.Width),
+                    Y = rect.Top + ResolveCoordinate(input.Y, input.NormY, rect.Height)
+                };
+                int left = GetSystemMetrics(76), top = GetSystemMetrics(77);
+                int width = GetSystemMetrics(78), height = GetSystemMetrics(79);
+                if (point.X < left || (long)point.X >= (long)left + width ||
+                    point.Y < top || (long)point.Y >= (long)top + height ||
+                    GetAncestor(WindowFromPoint(point), 2) != hwnd) // GA_ROOT; do not click overlaid windows.
+                    return Fail("The target point is not on the visible target window.", out error);
+
+                events.Add(Mouse(MouseMoveAbsolute, ToAbsolute(point.X - left, width), ToAbsolute(point.Y - top, height)));
+                var (down, up) = input.Button switch
+                {
+                    MouseButtonKind.Right => (0x0008u, 0x0010u),
+                    MouseButtonKind.Middle => (0x0020u, 0x0040u),
+                    _ => (0x0002u, 0x0004u)
+                };
+                if (input.Kind is InputEventKind.MouseDown or InputEventKind.Click or InputEventKind.DoubleClick)
+                    events.Add(Mouse(down));
+                if (input.Kind is InputEventKind.MouseUp or InputEventKind.Click or InputEventKind.DoubleClick)
+                    events.Add(Mouse(up));
+                if (input.Kind == InputEventKind.DoubleClick)
+                {
+                    events.Add(Mouse(down));
+                    events.Add(Mouse(up));
+                }
+                if (input.Kind == InputEventKind.MouseWheel)
+                    events.Add(Mouse(0x0800, data: unchecked((uint)input.WheelDelta)));
+                break;
+        }
+        var batch = events.ToArray();
+        if (!StillForeground(hwnd, window.Pid))
+            return Fail("Target foreground changed before input could be sent.", out error);
+        return SendInput((uint)batch.Length, batch, Marshal.SizeOf<NativeInput>()) == batch.Length
+            || Fail($"SendInput did not insert the full batch (Win32 {Marshal.GetLastWin32Error()}).", out error);
+    }
+
+    public bool TryResizeWindow(WindowInfo window, int width, int height, out string error)
+    {
+        if (width is < 160 or > 3840 || height is < 120 or > 2160)
+            return Fail("Window size is out of range.", out error);
+        if (!TryActivate(window, out var hwnd, out error))
+            return false;
+        return SetWindowPos(hwnd, 0, 0, 0, width, height, 0x0016) // NOMOVE | NOZORDER | NOACTIVATE
+            || Fail($"SetWindowPos failed (Win32 {Marshal.GetLastWin32Error()}).", out error);
+    }
+
+    private bool TryActivate(WindowInfo window, out nint hwnd, out string error)
+    {
+        hwnd = (nint)window.Hwnd;
+        if (parentSessionId <= 0 || sessionId <= 0 || sessionId == parentSessionId || sessionId == WTSGetActiveConsoleSessionId())
+            return Fail("Native input is restricted to the child session.", out error);
+        try
+        {
+            using var target = Process.GetProcessById(window.Pid);
+            if (target.SessionId != sessionId || !WindowEnumerator.IsSameProcess(hwnd, window.Pid))
+                return Fail("Target window identity changed.", out error);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return Fail("Could not verify target window identity.", out error);
+        }
+        if (!SetForegroundWindow(hwnd) || !StillForeground(hwnd, window.Pid))
+            return Fail("Could not activate the target window.", out error);
+        error = string.Empty;
+        return true;
+    }
+
+    private static bool StillForeground(nint hwnd, int pid) =>
+        GetForegroundWindow() == hwnd && WindowEnumerator.IsSameProcess(hwnd, pid);
+
+    private static bool Fail(string message, out string error) { error = message; return false; }
+    private static int ResolveCoordinate(int? pixel, double? norm, int length) => pixel is { } p
+        ? Math.Clamp(p, 0, length - 1)
+        : (int)Math.Round(Math.Clamp(norm ?? 0.5, 0, 1) * (length - 1));
+    private static int ToAbsolute(int offset, int size) => (int)Math.Min(65535, (offset * 65536L + size - 1) / size);
+
+    private static NativeInput Mouse(uint flags, int x = 0, int y = 0, uint data = 0) => new()
+    {
+        Data = new InputUnion { Mouse = new MouseInput { X = x, Y = y, Data = data, Flags = flags } }
+    };
+    private static NativeInput Key(ushort vk, ushort scan, uint flags) => new()
+    {
+        Type = 1, Data = new InputUnion { Key = new KeyboardInput { Vk = vk, Scan = scan, Flags = flags } }
+    };
+
+    [StructLayout(LayoutKind.Sequential)] private struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] private struct NativeInput { public uint Type; public InputUnion Data; }
+    [StructLayout(LayoutKind.Explicit)] private struct InputUnion
+    {
+        [FieldOffset(0)] public MouseInput Mouse;
+        [FieldOffset(0)] public KeyboardInput Key;
+    }
+    [StructLayout(LayoutKind.Sequential)] private struct MouseInput
+    {
+        public int X, Y;
+        public uint Data, Flags, Time;
+        public nuint Extra;
+    }
+    [StructLayout(LayoutKind.Sequential)] private struct KeyboardInput
+    {
+        public ushort Vk, Scan;
+        public uint Flags, Time;
+        public nuint Extra;
+    }
+
+    [DllImport("kernel32.dll")] private static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint hwnd);
+    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] private static extern nint WindowFromPoint(Point point);
+    [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
+    [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, NativeInput[] inputs, int size);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int width, int height, uint flags);
+}

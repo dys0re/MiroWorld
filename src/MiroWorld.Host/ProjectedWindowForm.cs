@@ -1,4 +1,5 @@
-﻿using System.Drawing.Imaging;
+using System.Diagnostics;
+using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using MiroWorld.Core;
 using MiroWorld.Windows;
@@ -16,6 +17,13 @@ internal sealed class ProjectedWindowForm : Form
     private uint? sequence;
     public OwnerRole OwnerRole { get; private set; }
     public event Action? ToggleOwner;
+    public event Action<WindowInputEvent>? InputEvent;
+    public event Action<int, int>? ResizeRequested;
+    private readonly HashSet<MouseButtons> heldButtons = [];
+    private readonly HashSet<Keys> forwardedKeys = [];
+    private long lastMove;
+    private Size resizeStart;
+    private char? highSurrogate;
 
     public ProjectedWindowForm(WindowInfo window, IFrameTransport channel)
     {
@@ -34,6 +42,26 @@ internal sealed class ProjectedWindowForm : Form
         Controls.Add(toolbar);
         toggle.Click += (_, _) => ToggleOwner?.Invoke();
         close.Click += (_, _) => Close();
+        surface.MouseMove += (_, e) => ForwardMouse(InputEventKind.MouseMove, e);
+        surface.MouseDown += (_, e) => ForwardMouse(InputEventKind.MouseDown, e);
+        surface.MouseUp += (_, e) => ForwardMouse(InputEventKind.MouseUp, e);
+        surface.MouseWheel += (_, e) => ForwardMouse(InputEventKind.MouseWheel, e);
+        surface.KeyDown += (_, e) => ForwardKeyDown(e);
+        surface.KeyUp += (_, e) =>
+        {
+            if (OwnerRole == OwnerRole.Human && forwardedKeys.Remove(e.KeyCode))
+            {
+                e.Handled = true;
+                InputEvent?.Invoke(new(InputEventKind.KeyUp, OwnerRole.Human, VirtualKey: (ushort)e.KeyCode));
+            }
+        };
+        surface.KeyPress += (_, e) => ForwardText(e);
+        ResizeBegin += (_, _) => resizeStart = surface.ClientSize;
+        ResizeEnd += (_, _) =>
+        {
+            if (OwnerRole == OwnerRole.Human && WindowState == FormWindowState.Normal && surface.ClientSize != resizeStart)
+                ResizeRequested?.Invoke(Math.Clamp(surface.Width, 160, 3840), Math.Clamp(surface.Height, 120, 2160));
+        };
         SetOwnerRole(window.Owner);
         refresh.Tick += (_, _) => ReadFrame();
         refresh.Start();
@@ -42,9 +70,89 @@ internal sealed class ProjectedWindowForm : Form
     public void SetOwnerRole(OwnerRole role)
     {
         OwnerRole = role;
-        badge.Text = role.ToString();
-        badge.BackColor = role == OwnerRole.Human ? Color.PeachPuff : Color.LightCyan;
+        if (role != OwnerRole.Human)
+        {
+            heldButtons.Clear();
+            forwardedKeys.Clear();
+            highSurrogate = null;
+            surface.Capture = false;
+        }
+        badge.Text = role == OwnerRole.Human ? "Human - Interactive" : "Agent - READ ONLY";
+        badge.BackColor = role == OwnerRole.Human ? Color.PeachPuff : Color.Gold;
         toggle.Text = role == OwnerRole.Human ? "归还 Agent" : "接管";
+    }
+
+    private void ForwardMouse(InputEventKind kind, MouseEventArgs e)
+    {
+        if (OwnerRole != OwnerRole.Human)
+            return;
+        var rect = surface.ImageBounds;
+        if (rect.IsEmpty || (!rect.Contains(e.Location) && (heldButtons.Count == 0 ||
+            kind is InputEventKind.MouseDown or InputEventKind.MouseWheel)))
+            return;
+        var button = e.Button switch
+        {
+            MouseButtons.Left => MouseButtonKind.Left,
+            MouseButtons.Right => MouseButtonKind.Right,
+            MouseButtons.Middle => MouseButtonKind.Middle,
+            _ => (MouseButtonKind?)null
+        };
+        switch (kind)
+        {
+            case InputEventKind.MouseMove:
+                var now = Stopwatch.GetTimestamp();
+                if (Stopwatch.GetElapsedTime(lastMove, now) < TimeSpan.FromMilliseconds(30))
+                    return;
+                lastMove = now;
+                break;
+            case InputEventKind.MouseDown:
+                if (button is null || !heldButtons.Add(e.Button))
+                    return;
+                surface.Focus();
+                surface.Capture = true;
+                break;
+            case InputEventKind.MouseUp:
+                if (button is null || !heldButtons.Remove(e.Button))
+                    return;
+                surface.Capture = heldButtons.Count > 0;
+                break;
+        }
+        var nx = Math.Clamp((double)(e.X - rect.Left) / Math.Max(1, rect.Width - 1), 0, 1);
+        var ny = Math.Clamp((double)(e.Y - rect.Top) / Math.Max(1, rect.Height - 1), 0, 1);
+        InputEvent?.Invoke(new(kind, OwnerRole.Human, nx, ny, Button: button, WheelDelta: e.Delta));
+    }
+
+    private void ForwardKeyDown(KeyEventArgs e)
+    {
+        if (OwnerRole != OwnerRole.Human)
+            return;
+        // Printable keys use KeyPress/Unicode, not both a virtual key and text.
+        var key = e.KeyCode;
+        var printable = key is >= Keys.A and <= Keys.Z or >= Keys.D0 and <= Keys.D9 or
+            >= Keys.NumPad0 and <= Keys.Divide or >= Keys.OemSemicolon and <= Keys.OemBackslash or Keys.Space;
+        if (!forwardedKeys.Contains(key) && printable && !e.Control && !e.Alt)
+            return;
+        forwardedKeys.Add(key);
+        e.SuppressKeyPress = true;
+        InputEvent?.Invoke(new(InputEventKind.KeyDown, OwnerRole.Human, VirtualKey: (ushort)key));
+    }
+
+    private void ForwardText(KeyPressEventArgs e)
+    {
+        if (OwnerRole != OwnerRole.Human || char.IsControl(e.KeyChar))
+            return;
+        e.Handled = true;
+        if (char.IsHighSurrogate(e.KeyChar))
+        {
+            highSurrogate = e.KeyChar;
+            return;
+        }
+        var high = highSurrogate;
+        highSurrogate = null;
+        if (!char.IsLowSurrogate(e.KeyChar))
+            InputEvent?.Invoke(new(InputEventKind.TextInput, OwnerRole.Human, Text: e.KeyChar.ToString()));
+        else if (high is { } h)
+            InputEvent?.Invoke(new(InputEventKind.TextInput, OwnerRole.Human, Text: string.Concat(h, e.KeyChar)));
     }
 
     private void ReadFrame()
@@ -69,9 +177,26 @@ internal sealed class ProjectedWindowForm : Form
 
         public FramePanel()
         {
+            SetStyle(ControlStyles.Selectable, true);
+            TabStop = true;
             DoubleBuffered = true;
             ResizeRedraw = true;
             BackColor = Color.FromArgb(24, 27, 32);
+        }
+
+        protected override bool IsInputKey(Keys keyData) => true;
+
+        public Rectangle ImageBounds
+        {
+            get
+            {
+                if (bitmap is null || Width <= 0 || Height <= 0)
+                    return Rectangle.Empty;
+                var scale = Math.Min((double)Width / bitmap.Width, (double)Height / bitmap.Height);
+                var w = Math.Max(1, (int)(bitmap.Width * scale));
+                var h = Math.Max(1, (int)(bitmap.Height * scale));
+                return new Rectangle((Width - w) / 2, (Height - h) / 2, w, h);
+            }
         }
 
         public void UpdateFrame(FrameInfo frame, byte[] data)
@@ -104,12 +229,9 @@ internal sealed class ProjectedWindowForm : Form
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 return;
             }
-            if (ClientSize.Width == 0 || ClientSize.Height == 0)
-                return;
-            var scale = Math.Min((double)Width / bitmap.Width, (double)Height / bitmap.Height);
-            var w = Math.Max(1, (int)(bitmap.Width * scale));
-            var h = Math.Max(1, (int)(bitmap.Height * scale));
-            e.Graphics.DrawImage(bitmap, new Rectangle((Width - w) / 2, (Height - h) / 2, w, h));
+            var bounds = ImageBounds;
+            if (!bounds.IsEmpty)
+                e.Graphics.DrawImage(bitmap, bounds);
         }
 
         protected override void Dispose(bool disposing)
