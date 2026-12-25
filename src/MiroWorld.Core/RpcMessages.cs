@@ -29,13 +29,14 @@ public sealed record WindowInputEvent([property: JsonRequired] InputEventKind Ki
 public sealed record SendWindowInputResult(long Hwnd, bool Executed);
 public sealed record ResizeWindowResult(long Hwnd, int Width, int Height);
 public sealed record GetWindowIconResult(long Hwnd, string? IconPngBase64);
-public sealed record CaptureWindowPngResult(long Hwnd, int Width, int Height, string PngBase64);
+public sealed record CaptureWindowPngResult(long Hwnd, int Width, int Height, string PngBase64,
+    int AnchorOffsetX = 0, int AnchorOffsetY = 0, bool HasExpandedBounds = false);
 
 public sealed record RpcRequest([property: JsonRequired] Guid Id,
-    [property: JsonRequired] RpcAction Action, string? AppKey = null, long? Hwnd = null, OwnerRole? Owner = null, WindowInputEvent? Input = null, int? Width = null, int? Height = null)
+    [property: JsonRequired] RpcAction Action, string? AppKey = null, long? Hwnd = null, OwnerRole? Owner = null, WindowInputEvent? Input = null, int? Width = null, int? Height = null, int? TargetPid = null)
 {
-    public static RpcRequest Create(RpcAction action, string? appKey = null, long? hwnd = null, OwnerRole? owner = null, WindowInputEvent? input = null, int? width = null, int? height = null) =>
-        new(Guid.NewGuid(), action, appKey, hwnd, owner, input, width, height);
+    public static RpcRequest Create(RpcAction action, string? appKey = null, long? hwnd = null, OwnerRole? owner = null, WindowInputEvent? input = null, int? width = null, int? height = null, int? targetPid = null) =>
+        new(Guid.NewGuid(), action, appKey, hwnd, owner, input, width, height, targetPid);
 }
 
 public sealed record RpcResponse([property: JsonRequired] Guid Id,
@@ -58,7 +59,8 @@ public sealed record ShutdownResult([property: JsonRequired] bool Accepted);
 public sealed record WindowInfo([property: JsonRequired] long Hwnd, [property: JsonRequired] string Title,
     [property: JsonRequired] string ProcessName, [property: JsonRequired] int Pid,
     [property: JsonRequired] int Width, [property: JsonRequired] int Height, [property: JsonRequired] OwnerRole Owner);
-public sealed record ListWindowsResult([property: JsonRequired] IReadOnlyList<WindowInfo> Windows);
+public sealed record ListWindowsResult([property: JsonRequired] IReadOnlyList<WindowInfo> Windows,
+    IReadOnlyList<long>? ProjectedHwnds = null);
 public sealed record StartProjectionResult([property: JsonRequired] long Hwnd,
     [property: JsonRequired] string ChannelPath, [property: JsonRequired] int CapacityBytes);
 public sealed record StopProjectionResult([property: JsonRequired] long Hwnd, [property: JsonRequired] bool Stopped);

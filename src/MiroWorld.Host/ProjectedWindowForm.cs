@@ -18,6 +18,7 @@ internal sealed class ProjectedWindowForm : Form
     private readonly HashSet<MouseButtons> heldButtons = [];
     private readonly HashSet<Keys> forwardedKeys = [];
     private Bitmap? bitmap;
+    private Point frameAnchor, appliedAnchor;
     private Icon? windowIcon;
     private byte[] scratch = [];
     private uint? sequence;
@@ -37,8 +38,10 @@ internal sealed class ProjectedWindowForm : Form
     public event Action<WindowInputEvent>? InputEvent;
     public event Action<int, int>? ResizeRequested;
 
+    internal int TargetPid { get; }
     public ProjectedWindowForm(WindowInfo window, IFrameTransport channel)
     {
+        TargetPid = window.Pid;
         this.channel = channel;
         appId = $"MiroWorld.Projection.P{Environment.ProcessId}.W{window.Hwnd:X}";
         AutoScaleMode = AutoScaleMode.None;
@@ -251,9 +254,16 @@ internal sealed class ProjectedWindowForm : Form
         }
         var (nx, ny) = NormalizePoint(e.Location, ClientSize);
         // Also send exact pixels because the existing M3 normalized-only input uses length - 1.
-        var x = Math.Clamp(bitmap.Width == rect.Width ? e.X : (int)(nx * bitmap.Width), 0, bitmap.Width - 1);
-        var y = Math.Clamp(bitmap.Height == rect.Height ? e.Y : (int)(ny * bitmap.Height), 0, bitmap.Height - 1);
-        InputEvent?.Invoke(new(kind, OwnerRole.Human, nx, ny, x, y, button, WheelDelta: e.Delta));
+        var point = ToMainWindowPoint(e.Location, rect.Size, bitmap.Size, frameAnchor);
+        InputEvent?.Invoke(new(kind, OwnerRole.Human, nx, ny, point.X, point.Y, button, WheelDelta: e.Delta));
+    }
+
+    internal static Point ToMainWindowPoint(Point point, Size client, Size frame, Point anchor)
+    {
+        var (nx, ny) = NormalizePoint(point, client);
+        var x = Math.Clamp(client.Width == frame.Width ? point.X : (int)(nx * frame.Width), 0, frame.Width - 1);
+        var y = Math.Clamp(client.Height == frame.Height ? point.Y : (int)(ny * frame.Height), 0, frame.Height - 1);
+        return new Point(x - anchor.X, y - anchor.Y);
     }
 
     internal static (double X, double Y) NormalizePoint(Point point, Size client) =>
@@ -299,13 +309,21 @@ internal sealed class ProjectedWindowForm : Form
             UpdateFrame(frame);
         if (bitmap is null || inSizeMove || WindowState != FormWindowState.Normal)
             return;
-        if (pendingResize != 0 && bitmap.Size == frameBeforeResize &&
+        if (pendingResize != 0 && bitmap.Size == frameBeforeResize && frameAnchor == appliedAnchor &&
             Stopwatch.GetElapsedTime(pendingResize) < TimeSpan.FromMilliseconds(750))
             return; // Avoid snapping back to a frame captured before the resize RPC.
         pendingResize = 0;
-        if (ClientSize != bitmap.Size)
-            Size = bitmap.Size; // WM_NCCALCSIZE makes native window size equal to client size.
+        if (ClientSize != bitmap.Size || frameAnchor != appliedAnchor)
+        {
+            // WM_NCCALCSIZE makes native window size equal to client size. Move and resize together.
+            var origin = Reanchor(Location, appliedAnchor, frameAnchor);
+            SetBounds(origin.X, origin.Y, bitmap.Width, bitmap.Height);
+            appliedAnchor = frameAnchor;
+        }
     }
+
+    internal static Point Reanchor(Point origin, Point oldAnchor, Point newAnchor) =>
+        new(origin.X + oldAnchor.X - newAnchor.X, origin.Y + oldAnchor.Y - newAnchor.Y);
 
     private void UpdateFrame(FrameInfo frame)
     {
@@ -325,6 +343,7 @@ internal sealed class ProjectedWindowForm : Form
                     Marshal.Copy(scratch, row * frame.Stride, bits.Scan0 + row * bits.Stride, frame.Width * 4);
         }
         finally { bitmap.UnlockBits(bits); }
+        frameAnchor = new Point(frame.AnchorOffsetX, frame.AnchorOffsetY);
         Invalidate();
     }
 

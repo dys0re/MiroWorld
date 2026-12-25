@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -23,6 +24,7 @@ public sealed class CuaHttpServer : IDisposable
     private readonly CancellationTokenSource stop = new();
     private readonly Func<RpcRequest, CancellationToken, Task<RpcResponse>> send;
     private readonly byte[] authorization;
+    private readonly ConcurrentDictionary<long, ScreenshotGeometry> screenshots = new();
     private int disposed;
 
     public string Token { get; } = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
@@ -84,6 +86,7 @@ public sealed class CuaHttpServer : IDisposable
             { context.Response.Abort(); }
             finally { context.Response.Close(); }
         }
+        screenshots.Clear();
     }
 
     private async Task HandleAsync(HttpListenerContext context, CancellationToken token)
@@ -121,6 +124,8 @@ public sealed class CuaHttpServer : IDisposable
                     await ErrorAsync(response, 400, "Invalid action parameters.", token).ConfigureAwait(false);
                     return;
                 }
+                if (screenshots.TryGetValue(hwnd, out var geometry))
+                    input = TranslateActionRequest(input, geometry);
                 command = RpcRequest.Create(RpcAction.SendWindowInput, hwnd: hwnd, input: input);
             }
         }
@@ -152,8 +157,11 @@ public sealed class CuaHttpServer : IDisposable
         {
             var error = reply.Error ?? "Agent rejected the command.";
             var status = error.StartsWith("CONFLICT:", StringComparison.Ordinal) ? 409 :
-                error.StartsWith("NOT_FOUND:", StringComparison.Ordinal) ? 404 :
+                error.StartsWith("NOT_FOUND:", StringComparison.Ordinal) ||
+                error.StartsWith("WINDOW_GONE:", StringComparison.Ordinal) ? 404 :
                 error.StartsWith("INVALID:", StringComparison.Ordinal) ? 400 : 422;
+            if (status == 404 && command.Hwnd is { } hwnd)
+                screenshots.TryRemove(hwnd, out _);
             await ErrorAsync(response, status, error, token).ConfigureAwait(false);
             return;
         }
@@ -162,9 +170,19 @@ public sealed class CuaHttpServer : IDisposable
             if (command.Action == RpcAction.CaptureWindowPng)
             {
                 var image = reply.ReadResult<CaptureWindowPngResult>();
-                if (image.Hwnd != command.Hwnd || image.PngBase64 is null)
+                if (image.Hwnd != command.Hwnd || image.PngBase64 is null ||
+                    image.AnchorOffsetX < 0 || image.AnchorOffsetX >= image.Width ||
+                    image.AnchorOffsetY < 0 || image.AnchorOffsetY >= image.Height)
                     throw new InvalidDataException("Invalid screenshot result.");
-                await WriteAsync(response, 200, "image/png", Convert.FromBase64String(image.PngBase64), token).ConfigureAwait(false);
+                var png = Convert.FromBase64String(image.PngBase64);
+                // Keep the existing PNG response unless the client explicitly requests JSON.
+                if (request.AcceptTypes?.Contains("application/json", StringComparer.OrdinalIgnoreCase) == true)
+                    await WriteJsonAsync(response, 200, new { image.Hwnd, image.Width, image.Height, image.PngBase64,
+                        image.AnchorOffsetX, image.AnchorOffsetY }, token).ConfigureAwait(false);
+                else
+                    await WriteAsync(response, 200, "image/png", png, token).ConfigureAwait(false);
+                screenshots[image.Hwnd] = new(image.Width, image.Height, image.AnchorOffsetX, image.AnchorOffsetY,
+                    image.HasExpandedBounds);
             }
             else if (command.Action == RpcAction.ListWindows)
                 await WriteJsonAsync(response, 200, reply.ReadResult<ListWindowsResult>(), token).ConfigureAwait(false);
@@ -188,7 +206,12 @@ public sealed class CuaHttpServer : IDisposable
         ActionBody? body;
         try { body = JsonSerializer.Deserialize<ActionBody>(buffer.AsSpan(0, count), Json); }
         catch (JsonException) { return null; }
-        if (body is null || body.NormX is < 0 or > 1 || body.NormY is < 0 or > 1)
+        if (body is null || (body.Nx is not null && body.NormX is not null) ||
+            (body.Ny is not null && body.NormY is not null))
+            return null;
+        var nx = body.Nx ?? body.NormX;
+        var ny = body.Ny ?? body.NormY;
+        if (nx is < 0 or > 1 || ny is < 0 or > 1)
             return null;
         InputEventKind? kind = body.Action switch
         {
@@ -196,10 +219,13 @@ public sealed class CuaHttpServer : IDisposable
             "double_click" => InputEventKind.DoubleClick,
             "type" => InputEventKind.TextInput,
             "key" => InputEventKind.KeyDown,
-            "scroll" => InputEventKind.MouseWheel,
+            "mouse_down" => InputEventKind.MouseDown,
+            "mouse_up" => InputEventKind.MouseUp,
+            "mouse_move" => InputEventKind.MouseMove,
+            "scroll" or "wheel" => InputEventKind.MouseWheel,
             _ => null
         };
-        if (kind is null || (kind is InputEventKind.Click or InputEventKind.DoubleClick && body.X is null && body.NormX is null))
+        if (kind is null || (kind is InputEventKind.Click or InputEventKind.DoubleClick && body.X is null && nx is null))
             return null;
         MouseButtonKind? button = body.Button switch
         {
@@ -210,13 +236,39 @@ public sealed class CuaHttpServer : IDisposable
         };
         if (body.Button is not null && button is null)
             return null;
-        var input = new WindowInputEvent(kind.Value, OwnerRole.Agent, body.NormX, body.NormY, body.X, body.Y,
+        var input = new WindowInputEvent(kind.Value, OwnerRole.Agent, nx, ny, body.X, body.Y,
             button, body.WheelDelta, body.VirtualKey, body.Text);
         return input.IsValid() ? input : null;
     }
 
+    internal readonly record struct ScreenshotGeometry(int Width, int Height, int AnchorOffsetX, int AnchorOffsetY,
+        bool HasExpandedBounds = false);
+
+    internal static WindowInputEvent TranslateActionRequest(WindowInputEvent input, ScreenshotGeometry geometry)
+    {
+        if (input.Kind is not (InputEventKind.Click or InputEventKind.DoubleClick or InputEventKind.MouseDown or
+            InputEventKind.MouseUp or InputEventKind.MouseMove or InputEventKind.MouseWheel) ||
+            (!geometry.HasExpandedBounds && geometry.AnchorOffsetX == 0 && geometry.AnchorOffsetY == 0))
+            return input;
+
+        if (input.X is int x && input.Y is int y)
+            return input with { X = SubtractOffset(x, geometry.AnchorOffsetX), Y = SubtractOffset(y, geometry.AnchorOffsetY),
+                NormX = null, NormY = null };
+        if (input.NormX is double nx && input.NormY is double ny)
+            return input with
+            {
+                X = (int)Math.Round(Math.Clamp(nx, 0, 1) * Math.Max(1, geometry.Width - 1)) - geometry.AnchorOffsetX,
+                Y = (int)Math.Round(Math.Clamp(ny, 0, 1) * Math.Max(1, geometry.Height - 1)) - geometry.AnchorOffsetY,
+                NormX = null,
+                NormY = null
+            };
+        return input;
+    }
+
+    private static int SubtractOffset(int pixel, int offset) => (int)Math.Max(int.MinValue, (long)pixel - offset);
+
     private sealed record ActionBody(string? Action, int? X, int? Y, double? NormX, double? NormY,
-        string? Button, string? Text, ushort VirtualKey, int WheelDelta);
+        string? Button, string? Text, ushort VirtualKey, int WheelDelta, double? Nx, double? Ny);
 
     private static Task ErrorAsync(HttpListenerResponse response, int status, string error, CancellationToken token) =>
         WriteJsonAsync(response, status, new { error }, token);

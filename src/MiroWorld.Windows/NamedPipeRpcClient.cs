@@ -44,21 +44,31 @@ public sealed class NamedPipeRpcConnection : IDisposable
 
     public async Task<RpcResponse> SendAsync(RpcRequest request, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(timeout);
-        await exchange.WaitAsync(deadline.Token).ConfigureAwait(false);
+        using var deadline = new CancellationTokenSource(timeout);
+        using var queued = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+        try { await exchange.WaitAsync(queued.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
         try
         {
-            await RpcMessages.WriteAsync(pipe, request, deadline.Token).ConfigureAwait(false);
-            var response = await RpcMessages.ReadAsync<RpcResponse>(pipe, deadline.Token).ConfigureAwait(false)
-                ?? throw new EndOfStreamException("RPC server closed without replying.");
-            if (response.Id != request.Id || (response.Success
-                    ? response.Result is null || response.Error is not null
-                    : string.IsNullOrWhiteSpace(response.Error) || response.Result is not null))
-                throw new InvalidDataException("Invalid RPC response envelope.");
-            return response;
+            cancellationToken.ThrowIfCancellationRequested();
+            deadline.Token.ThrowIfCancellationRequested();
+            // Once the frame starts, caller cancellation must not interrupt the exchange.
+            try
+            {
+                await RpcMessages.WriteAsync(pipe, request, deadline.Token).ConfigureAwait(false);
+                var response = await RpcMessages.ReadAsync<RpcResponse>(pipe, deadline.Token).ConfigureAwait(false)
+                    ?? throw new EndOfStreamException("RPC server closed without replying.");
+                if (response.Id != request.Id || (response.Success
+                        ? response.Result is null || response.Error is not null
+                        : string.IsNullOrWhiteSpace(response.Error) || response.Result is not null))
+                    throw new InvalidDataException("Invalid RPC response envelope.");
+                return response;
+            }
+            catch { Dispose(); throw; } // Must not reuse a connection after a partial exchange.
         }
-        catch { Dispose(); throw; } // Must not reuse a connection after a partial exchange.
         finally { exchange.Release(); }
     }
 

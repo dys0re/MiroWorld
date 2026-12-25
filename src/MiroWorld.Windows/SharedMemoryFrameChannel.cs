@@ -7,7 +7,7 @@ namespace MiroWorld.Windows;
 public sealed unsafe class SharedMemoryFrameChannel : IFrameTransport
 {
     private const int PrefixBytes = 8; // Aligned uint sequence at file offset zero.
-    private const int FrameHeaderBytes = 24;
+    private const int FrameHeaderBytes = 32;
     public const int MaxCapacityBytes = 64 * 1024 * 1024;
     private readonly object gate = new();
     private readonly MemoryMappedFile mapping;
@@ -87,6 +87,8 @@ public sealed unsafe class SharedMemoryFrameChannel : IFrameTransport
             *(int*)(slot + 4) = info.Height;
             *(int*)(slot + 8) = info.Stride;
             *(long*)(slot + 16) = info.TimestampTicks;
+            *(int*)(slot + 24) = info.AnchorOffsetX;
+            *(int*)(slot + 28) = info.AnchorOffsetY;
             pixels.CopyTo(new Span<byte>(slot + FrameHeaderBytes, length));
             Interlocked.Increment(ref sequence);
             return true;
@@ -105,7 +107,8 @@ public sealed unsafe class SharedMemoryFrameChannel : IFrameTransport
             if ((before & 1) != 0 || lastSequence == before)
                 return false;
             var slot = Slot(before);
-            var candidate = new FrameInfo(*(int*)slot, *(int*)(slot + 4), *(int*)(slot + 8), *(long*)(slot + 16));
+            var candidate = new FrameInfo(*(int*)slot, *(int*)(slot + 4), *(int*)(slot + 8), *(long*)(slot + 16),
+                *(int*)(slot + 24), *(int*)(slot + 28));
             if (!candidate.TryGetByteCount(CapacityBytes, out var length))
                 return false; // Also rejects the initial all-zero header.
             if (scratch.Length < length)

@@ -118,7 +118,7 @@ public sealed class OwnershipCoordinator
     }
 
     // Reclaims leases for destroyed windows or reused HWNDs whose PID changed, and releases stale InputLease.
-    public void ReconcileLiveWindows(IReadOnlyDictionary<long, int> liveWindows)
+    public void ReconcileLiveWindows(IReadOnlyDictionary<long, int> liveWindows, Func<long, int, bool>? isAlive = null)
     {
         ArgumentNullException.ThrowIfNull(liveWindows);
         lock (gate)
@@ -126,7 +126,7 @@ public sealed class OwnershipCoordinator
             List<long>? stale = null;
             foreach (var (hwnd, lease) in applications)
             {
-                if (!liveWindows.TryGetValue(hwnd, out var livePid) || livePid != lease.Pid)
+                if (liveWindows.TryGetValue(hwnd, out var livePid) ? livePid != lease.Pid : isAlive?.Invoke(hwnd, lease.Pid) != true)
                     (stale ??= []).Add(hwnd);
             }
             if (stale is not null)
@@ -135,9 +135,8 @@ public sealed class OwnershipCoordinator
                     applications.Remove(hwnd);
             }
             if (input?.FocusedHwnd is { } focusedHwnd &&
-                (!liveWindows.TryGetValue(focusedHwnd, out var focusedPid) ||
-                 (applications.TryGetValue(focusedHwnd, out var focusedLease) && focusedLease.Pid != focusedPid) ||
-                 (stale?.Contains(focusedHwnd) ?? false)))
+                (!applications.ContainsKey(focusedHwnd) &&
+                 (!liveWindows.ContainsKey(focusedHwnd) || (stale?.Contains(focusedHwnd) ?? false))))
             {
                 var remainingHumanHwnd = FindRemainingHumanHwnd();
                 if (globalHumanTakeover)
