@@ -13,6 +13,9 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
     private const uint KeyUp = 0x0002;
     private const uint Unicode = 0x0004;
     private const uint ExtendedKey = 0x0001;
+    private const int SwRestore = 9;
+
+    public bool TryActivateWindow(WindowInfo window, out string error) => TryActivate(window, out _, out error);
 
     public bool TrySendInput(WindowInfo window, WindowInputEvent input, out string error)
     {
@@ -103,8 +106,33 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
         {
             return Fail("Could not verify target window identity.", out error);
         }
-        if (!SetForegroundWindow(hwnd) || !StillForeground(hwnd, window.Pid))
-            return Fail("Could not activate the target window.", out error);
+        if (IsIconic(hwnd))
+            ShowWindow(hwnd, SwRestore);
+
+        var curTid = GetCurrentThreadId();
+        var fgHwnd = GetForegroundWindow();
+        var fgTid = fgHwnd != 0 ? GetWindowThreadProcessId(fgHwnd, out _) : 0;
+        var targetTid = GetWindowThreadProcessId(hwnd, out _);
+        var attachedForeground = false;
+        var attachedTarget = false;
+        try
+        {
+            if (fgTid != 0 && fgTid != curTid)
+                attachedForeground = AttachThreadInput(curTid, fgTid, true);
+            if (targetTid != 0 && targetTid != curTid && targetTid != fgTid)
+                attachedTarget = AttachThreadInput(curTid, targetTid, true);
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+        }
+        finally
+        {
+            if (attachedTarget)
+                AttachThreadInput(curTid, targetTid, false);
+            if (attachedForeground)
+                AttachThreadInput(curTid, fgTid, false);
+        }
+        if (!StillForeground(hwnd, window.Pid))
+            return Fail("Could not activate the target window: it is not the verified foreground window.", out error);
         error = string.Empty;
         return true;
     }
@@ -128,19 +156,19 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
     };
 
     [StructLayout(LayoutKind.Sequential)] private struct Point { public int X, Y; }
-    [StructLayout(LayoutKind.Sequential)] private struct NativeInput { public uint Type; public InputUnion Data; }
-    [StructLayout(LayoutKind.Explicit)] private struct InputUnion
+    [StructLayout(LayoutKind.Sequential)] internal struct NativeInput { public uint Type; public InputUnion Data; }
+    [StructLayout(LayoutKind.Explicit)] internal struct InputUnion
     {
         [FieldOffset(0)] public MouseInput Mouse;
         [FieldOffset(0)] public KeyboardInput Key;
     }
-    [StructLayout(LayoutKind.Sequential)] private struct MouseInput
+    [StructLayout(LayoutKind.Sequential)] internal struct MouseInput
     {
         public int X, Y;
         public uint Data, Flags, Time;
         public nuint Extra;
     }
-    [StructLayout(LayoutKind.Sequential)] private struct KeyboardInput
+    [StructLayout(LayoutKind.Sequential)] internal struct KeyboardInput
     {
         public ushort Vk, Scan;
         public uint Flags, Time;
@@ -148,6 +176,12 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
     }
 
     [DllImport("kernel32.dll")] private static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] private static extern bool IsIconic(nint hwnd);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(nint hwnd, int command);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
+    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint currentThread, uint targetThread, bool attach);
+    [DllImport("user32.dll")] private static extern bool BringWindowToTop(nint hwnd);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint hwnd);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);

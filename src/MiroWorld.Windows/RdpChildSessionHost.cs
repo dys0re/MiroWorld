@@ -13,6 +13,7 @@ public sealed class RdpChildSessionHost : AxHost
         new("A3BC03A0-041D-42E3-AD22-882B7865C9C5")  // MsRdpClient8NotSafeForScripting
     ];
     private static readonly Guid EventsInterface = new("336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6");
+    private static readonly int[] DesktopScaleFactors = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
     private readonly (int Id, Delegate Handler)[] sinks;
     private object? control;
     private IMsRdpExtendedSettings? extended;
@@ -118,8 +119,15 @@ public sealed class RdpChildSessionHost : AxHost
         FrameBufferRedirectionSupported = null;
         dynamic client = control!;
         client.Server = "localhost";
-        client.DesktopWidth = Math.Clamp(ClientSize.Width, 640, 1920);
-        client.DesktopHeight = Math.Clamp(ClientSize.Height, 480, 1080);
+        // PerMonitorV2 already exposes screen bounds in physical pixels.
+        var bounds = Screen.PrimaryScreen?.Bounds ?? Screen.FromControl(this).Bounds;
+        var monitor = MonitorFromPoint(bounds.Location, 2); // MONITOR_DEFAULTTONEAREST
+        var dpi = monitor != 0 && GetDpiForMonitor(monitor, 0, out var dpiX, out _) == 0 ? (int)dpiX : DeviceDpi;
+        var (desktopWidth, desktopHeight, desktopScaleFactor) = CalculateSessionDisplay(bounds.Size, dpi);
+        client.DesktopWidth = desktopWidth;
+        client.DesktopHeight = desktopHeight;
+        TrySetDisplayProperty("DesktopScaleFactor", (uint)desktopScaleFactor);
+        TrySetDisplayProperty("DeviceScaleFactor", 100u);
         client.ColorDepth = 32;
         dynamic advanced = client.AdvancedSettings8;
         advanced.EnableCredSspSupport = true;
@@ -178,6 +186,32 @@ public sealed class RdpChildSessionHost : AxHost
             throw;
         }
     }
+
+    internal static (int Width, int Height, int DesktopScaleFactor) CalculateSessionDisplay(Size screenBounds, int dpi)
+    {
+        var scale = Math.Min(1.0, Math.Min(3840.0 / screenBounds.Width, 2160.0 / screenBounds.Height));
+        // The minimum takes precedence if an extreme aspect ratio cannot fit both limits.
+        var width = Math.Clamp((int)Math.Round(screenBounds.Width * scale), 640, 3840);
+        var height = Math.Clamp((int)Math.Round(screenBounds.Height * scale), 480, 2160);
+        var percent = Math.Clamp((int)Math.Round(dpi * 100.0 / 96.0), 100, 500);
+        return (width, height, DesktopScaleFactors.MinBy(factor => Math.Abs(factor - percent)));
+    }
+
+    private void TrySetDisplayProperty(string name, uint scale)
+    {
+        try
+        {
+            object value = scale;
+            extended!.PutProperty(name, ref value);
+        }
+        catch (Exception ex) when (ex is COMException or ArgumentException or NotSupportedException)
+        {
+            Diagnostic?.Invoke($"RDP {name}={scale} unavailable (0x{ex.HResult:X8}); continuing without it.");
+        }
+    }
+
+    [DllImport("user32.dll")] private static extern nint MonitorFromPoint(Point point, uint flags);
+    [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(nint monitor, int dpiType, out uint dpiX, out uint dpiY);
 
     private void ConnectWithFallback(dynamic client, dynamic secured, bool fbEnabled, bool startupApplied)
     {

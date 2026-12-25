@@ -21,6 +21,7 @@ internal sealed class ProjectedWindowForm : Form
     private byte[] scratch = [];
     private uint? sequence;
     private long lastMove;
+    private long? lastReadOnlyClick;
     private Size resizeStart;
     private Size frameBeforeResize;
     private long pendingResize;
@@ -31,6 +32,7 @@ internal sealed class ProjectedWindowForm : Form
     public OwnerRole OwnerRole { get; private set; }
     public event Action? ToggleOwner;
     public event Action? OpenTaskView;
+    public event Action? ReadOnlyClicked;
     public event Action<WindowInputEvent>? InputEvent;
     public event Action<int, int>? ResizeRequested;
 
@@ -53,6 +55,12 @@ internal sealed class ProjectedWindowForm : Form
         MouseMove += (_, e) => ForwardMouse(InputEventKind.MouseMove, e);
         MouseDown += (_, e) =>
         {
+            if (e.Button == MouseButtons.Left && OwnerRole == OwnerRole.Agent &&
+                (lastReadOnlyClick is not { } last || Stopwatch.GetElapsedTime(last) >= TimeSpan.FromSeconds(3)))
+            {
+                lastReadOnlyClick = Stopwatch.GetTimestamp();
+                ReadOnlyClicked?.Invoke();
+            }
             if (e.Button == MouseButtons.Left && (ModifierKeys & Keys.Alt) != 0)
             {
                 ReleaseCapture();

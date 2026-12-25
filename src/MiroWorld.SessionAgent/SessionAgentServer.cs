@@ -172,7 +172,10 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
     {
         if (request.Owner is not { } owner || !Enum.IsDefined(owner) || FindWindow(request.Hwnd) is not { } window)
             return RpcResponse.Reject(request.Id, "A visible HWND and valid owner are required.");
-        return RpcResponse.Ok(request.Id, ownership.SetWindowOwner(window.Hwnd, window.Pid, owner));
+        var result = ownership.SetWindowOwner(window.Hwnd, window.Pid, owner);
+        if (owner == OwnerRole.Human && !injector.TryActivateWindow(window, out var error))
+            Trace.TraceWarning("Could not activate Human-owned window 0x{0:X}: {1}", window.Hwnd, error);
+        return RpcResponse.Ok(request.Id, result);
     }
 
     private RpcResponse SetInputOwner(RpcRequest request)
