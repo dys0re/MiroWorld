@@ -1,7 +1,12 @@
-﻿namespace MiroWorld.Windows;
+namespace MiroWorld.Windows;
+
+public readonly record struct CaptionDragRect(int X, int Y, int Width, int Height)
+{
+    public bool IsValid => Width > 0 && Height > 0;
+}
 
 public readonly record struct FrameInfo(int Width, int Height, int Stride, long TimestampTicks,
-    int AnchorOffsetX = 0, int AnchorOffsetY = 0)
+    int AnchorOffsetX = 0, int AnchorOffsetY = 0, CaptionDragRect Caption = default)
 {
     public bool TryGetByteCount(int capacity, out int bytes)
     {

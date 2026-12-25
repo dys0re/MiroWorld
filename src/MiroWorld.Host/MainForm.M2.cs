@@ -194,7 +194,7 @@ internal sealed partial class MainForm
         taskView = form;
         form.FormClosed += (_, _) => { if (taskView == form) taskView = null; };
         form.RefreshWindows += async () => await RefreshTaskViewAsync(form);
-        form.Project += async window => await RunProjectionActionAsync(() => OpenProjectionAsync(window));
+        form.Project += async window => await RunProjectionActionAsync(() => OpenProjectionAsync(window, form));
         form.ToggleOwner += async window => await RunProjectionActionAsync(() => ToggleOwnerAsync(window.Hwnd, window.Owner, window.Pid));
         form.Observe += async () => await RunUiAsync(() => ObserveHostAsync(form));
         form.Show();
@@ -309,10 +309,17 @@ internal sealed partial class MainForm
         finally { m2Busy = false; }
     }
 
-    private async Task OpenProjectionAsync(WindowInfo window)
+    private void DismissTaskView(AgentTaskViewForm? source)
+    {
+        if (source is not null && ReferenceEquals(taskView, source) && !source.IsDisposed && !source.Disposing)
+            source.Close();
+    }
+
+    private async Task OpenProjectionAsync(WindowInfo window, AgentTaskViewForm? source = null)
     {
         if (projections.TryGetValue(window.Hwnd, out var existing))
         {
+            DismissTaskView(source);
             if (existing.WindowState == FormWindowState.Minimized)
                 existing.WindowState = FormWindowState.Normal;
             existing.Activate();
@@ -351,6 +358,8 @@ internal sealed partial class MainForm
                 await StopProjectionAsync(rpc, window.Hwnd);
             };
             form.Show(); // No owner: a normal independent taskbar and Alt+Tab window.
+            DismissTaskView(source);
+            form.Activate();
         }
         catch
         {

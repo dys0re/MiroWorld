@@ -11,6 +11,12 @@ namespace MiroWorld.Host;
 
 internal sealed partial class MainForm : Form
 {
+    protected override void WndProc(ref Message m)
+    {
+        FocusDiagnostics.Trace(this, m);
+        base.WndProc(ref m);
+    }
+
     private const string RunOnceKey = @"Software\Microsoft\Windows\CurrentVersion\RunOnce";
     private readonly WtsChildSessionService wts = new();
     private readonly WorkspaceStateMachine workspace = new($"MiroWorld-Agent-S{WtsChildSessionService.CurrentSessionId}");
