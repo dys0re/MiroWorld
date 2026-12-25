@@ -26,7 +26,11 @@ public sealed class RdpChildSessionHost : AxHost
         ClassId = clsid;
         sinks =
         [
-            (2, (Action)(() => Post(() => Diagnostic?.Invoke("RDP transport connected; waiting for child logon.")))),
+            (2, (Action)(() => Post(() =>
+            {
+                Diagnostic?.Invoke("RDP transport connected; waiting for child logon.");
+                TransportConnected?.Invoke();
+            }))),
             (3, (Action)(() => Post(() => LoginCompleted?.Invoke()))),
             (4, (Action<int>)(reason => Post(() =>
             {
@@ -46,6 +50,7 @@ public sealed class RdpChildSessionHost : AxHost
     public bool IsInteractive { get; private set; }
     [Browsable(false), DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Control? FallbackFocusTarget { get; set; }
+    public event Action? TransportConnected;
     public event Action? LoginCompleted;
     public event Action<int>? SessionDisconnected;
     public event Action<int>? FatalError;

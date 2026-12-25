@@ -157,14 +157,35 @@ internal sealed partial class MainForm : Form
                 init.EndInit();
                 candidate.EnsureAvailable();
                 candidate.Diagnostic += message => { if (view == candidate) Log(message); };
-                candidate.LoginCompleted += () =>
+                candidate.TransportConnected += () =>
                 {
                     if (view != candidate || disconnecting || workspace.State != WorkspaceState.Connecting)
                         return;
-                    connectionTimeout.Stop();
-                    workspace.ConfirmConnected();
                     RefreshWts();
-                    Log($"Child login complete (read-only). Successful reconnects: {workspace.ReconnectCount}.");
+                    // Reconnecting to an already-logged-on (Disc) child session fires OnConnected without OnLoginComplete.
+                    if (childSession is > 0 && childSession != parentSession)
+                    {
+                        connectionTimeout.Stop();
+                        workspace.ConfirmConnected();
+                        Log($"Reattached to existing child session {childSession} (read-only). Successful reconnects: {workspace.ReconnectCount}.");
+                        UpdateUi();
+                    }
+                };
+                candidate.LoginCompleted += () =>
+                {
+                    if (view != candidate || disconnecting)
+                        return;
+                    if (workspace.State == WorkspaceState.Connecting)
+                    {
+                        connectionTimeout.Stop();
+                        workspace.ConfirmConnected();
+                        RefreshWts();
+                        Log($"Child login complete (read-only). Successful reconnects: {workspace.ReconnectCount}.");
+                    }
+                    else
+                    {
+                        RefreshWts();
+                    }
                 };
                 candidate.SessionDisconnected += reason =>
                 {
@@ -400,6 +421,8 @@ internal sealed partial class MainForm : Form
         if (disposing && !lifetime.IsCancellationRequested)
         {
             lifetime.Cancel();
+            try { view?.Disconnect(); }
+            catch (Exception ex) when (IsOperational(ex)) { }
             ResetConnection();
             hotkey?.Dispose();
             keepAlive.Dispose();
