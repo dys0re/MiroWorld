@@ -87,6 +87,27 @@ public sealed class TaskbarUnityTests
     });
 
     [Fact]
+    public Task ForegroundProjectionRequiresAnExactLiveHandle() => OnSta(() =>
+    {
+        using var unrelated = new Form();
+        using var first = new ProjectedWindowForm(new WindowInfo(1, "First", "test", 1, 360, 240, OwnerRole.Agent), new FrameReader());
+        using var second = new ProjectedWindowForm(new WindowInfo(2, "Second", "test", 1, 360, 240, OwnerRole.Agent), new FrameReader());
+        using var uncreated = new ProjectedWindowForm(new WindowInfo(3, "Uncreated", "test", 1, 360, 240, OwnerRole.Agent), new FrameReader());
+        var projections = new Dictionary<long, ProjectedWindowForm> { [1] = first, [2] = second, [3] = uncreated };
+        _ = first.Handle;
+        var secondHwnd = second.Handle;
+
+        Assert.Null(MainForm.FindForegroundProjection(unrelated.Handle, projections));
+        Assert.Null(MainForm.FindForegroundProjection(nint.Zero, projections));
+        Assert.Equal(new KeyValuePair<long, ProjectedWindowForm>(2, second),
+            MainForm.FindForegroundProjection(secondHwnd, projections));
+        Assert.False(uncreated.IsHandleCreated);
+
+        second.Dispose();
+        Assert.Null(MainForm.FindForegroundProjection(secondHwnd, projections));
+    });
+
+    [Fact]
     public Task ProjectionUsesFullClientAndResyncsToTheCapturedPixelSize() => OnSta(() =>
     {
         var reader = new FrameReader();

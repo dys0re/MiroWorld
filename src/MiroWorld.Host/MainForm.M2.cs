@@ -12,7 +12,6 @@ internal sealed partial class MainForm
     private readonly Dictionary<long, ProjectedWindowForm> projections = new();
     private readonly WindowEnumerator windowEnumerator = new();
     private NamedPipeRpcConnection? agentConnection;
-    private readonly LinkedList<long> projectionActivation = new();
     private AgentTaskViewForm? taskView;
     private GlobalHotkeyManager? hotkey;
     private bool heartbeatInFlight;
@@ -98,7 +97,6 @@ internal sealed partial class MainForm
         foreach (var form in projections.Values.ToArray())
             form.Close();
         projections.Clear();
-        projectionActivation.Clear();
         taskView?.Close();
     }
 
@@ -229,10 +227,25 @@ internal sealed partial class MainForm
 
     private Task ToggleActiveProjectionOwnerAsync() => RunProjectionActionAsync(() =>
     {
-        if (projectionActivation.First is { } active && projections.TryGetValue(active.Value, out var form))
-            return ToggleOwnerAsync(active.Value, form.OwnerRole);
-        return Task.CompletedTask;
+        if (FindForegroundProjection(GetForegroundWindow(), projections) is not { } active)
+            return Task.CompletedTask;
+        return ToggleOwnerAsync(active.Key, active.Value.OwnerRole);
     });
+
+    internal static KeyValuePair<long, ProjectedWindowForm>? FindForegroundProjection(
+        nint foregroundHwnd, IEnumerable<KeyValuePair<long, ProjectedWindowForm>> openProjections)
+    {
+        if (foregroundHwnd == nint.Zero)
+            return null;
+
+        foreach (var projection in openProjections)
+        {
+            var form = projection.Value;
+            if (!form.IsDisposed && !form.Disposing && form.IsHandleCreated && form.Handle == foregroundHwnd)
+                return projection;
+        }
+        return null;
+    }
 
     private async Task<Icon?> GetProjectionIconAsync(NamedPipeRpcConnection rpc, long hwnd)
     {
@@ -265,6 +278,9 @@ internal sealed partial class MainForm
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool DestroyIcon(nint handle);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern nint GetForegroundWindow();
 
     private async Task RunProjectionActionAsync(Func<Task> action)
     {
@@ -317,16 +333,9 @@ internal sealed partial class MainForm
             form.ResizeRequested += async (width, height) => await ForwardProjectionAsync(rpc,
                 RpcRequest.Create(RpcAction.ResizeWindow, hwnd: window.Hwnd, width: width, height: height));
             projections.Add(window.Hwnd, form);
-            projectionActivation.AddLast(window.Hwnd);
-            form.Activated += (_, _) =>
-            {
-                projectionActivation.Remove(window.Hwnd);
-                projectionActivation.AddFirst(window.Hwnd);
-            };
             form.FormClosed += async (_, _) =>
             {
                 projections.Remove(window.Hwnd);
-                projectionActivation.Remove(window.Hwnd);
                 await StopProjectionAsync(rpc, window.Hwnd);
             };
             form.Show(); // No owner: a normal independent taskbar and Alt+Tab window.
@@ -334,7 +343,6 @@ internal sealed partial class MainForm
         catch
         {
             projections.Remove(window.Hwnd);
-            projectionActivation.Remove(window.Hwnd);
             form?.Dispose();
             channel?.Dispose();
             await StopProjectionAsync(rpc, window.Hwnd);
