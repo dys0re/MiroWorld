@@ -77,7 +77,12 @@ internal sealed class MainForm : Form
         mode.Click += (_, _) =>
         {
             var interactive = workspace.State == WorkspaceState.ConnectedReadOnly;
-            view!.SetInteractive(interactive);
+            if (!view!.SetInteractive(interactive))
+            {
+                Log("Failed to switch to Read-Only mode: native RDP focus did not leave the ActiveX subtree.");
+                UpdateUi();
+                return;
+            }
             workspace.SetInteractive(interactive);
             if (interactive)
                 view.Focus();

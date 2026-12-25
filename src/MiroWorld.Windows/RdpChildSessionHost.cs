@@ -174,35 +174,60 @@ public sealed class RdpChildSessionHost : AxHost
     // Call after SessionDisconnected; uses the same child-session settings and releases input ownership.
     public void Reconnect() => Connect();
 
-    public void SetInteractive(bool interactive)
+    public bool SetInteractive(bool interactive)
     {
         var hwnd = IsHandleCreated ? Handle : IntPtr.Zero;
-        var releaseFocus = !interactive && (IsInteractive || HasNativeFocus(hwnd));
-        IsInteractive = interactive;
-        // Disable the native ActiveX subtree before moving keyboard focus out of it.
-        if (!interactive && hwnd != IntPtr.Zero)
-            EnableWindow(hwnd, false);
-        Enabled = interactive;
-        TabStop = interactive;
-        if (!releaseFocus)
-            return;
-
-        var target = FallbackFocusTarget;
-        if (target is not null && target != this && !Contains(target) && target.CanFocus)
+        if (interactive)
         {
-            target.Focus();
-            if (HasNativeFocus(hwnd))
+            if (hwnd != IntPtr.Zero)
+                EnableWindow(hwnd, true);
+            Enabled = true;
+            TabStop = true;
+            IsInteractive = true;
+            return true;
+        }
+
+        var hadFocus = IsInteractive || HasNativeFocus(hwnd);
+        // Disable the native ActiveX subtree before moving keyboard focus out of it.
+        if (hwnd != IntPtr.Zero)
+            EnableWindow(hwnd, false);
+        Enabled = false;
+        TabStop = false;
+
+        if (hadFocus && HasNativeFocus(hwnd))
+        {
+            var target = FallbackFocusTarget;
+            if (target is not null && target != this && !Contains(target) && target.CanFocus)
             {
-                SetFocus(target.Handle);
-                Diagnostic?.Invoke(HasNativeFocus(hwnd)
-                    ? "Win32 SetFocus failed to release native RDP keyboard focus."
-                    : "Released native RDP keyboard focus with Win32 SetFocus.");
+                target.Focus();
+                if (HasNativeFocus(hwnd))
+                {
+                    SetFocus(target.Handle);
+                    Diagnostic?.Invoke(HasNativeFocus(hwnd)
+                        ? "Win32 SetFocus failed to release native RDP keyboard focus."
+                        : "Released native RDP keyboard focus with Win32 SetFocus.");
+                }
+            }
+            else
+            {
+                Diagnostic?.Invoke("Native RDP keyboard focus remains; no safe focus target is available.");
             }
         }
-        else if (HasNativeFocus(hwnd))
+
+        if (HasNativeFocus(hwnd))
         {
-            Diagnostic?.Invoke("Native RDP keyboard focus remains; no safe focus target is available.");
+            // Fail closed: do not claim Read-Only while the ActiveX subtree still holds native keyboard focus.
+            if (hwnd != IntPtr.Zero)
+                EnableWindow(hwnd, true);
+            Enabled = true;
+            TabStop = true;
+            IsInteractive = true;
+            Diagnostic?.Invoke("Refused transition to Read-Only because native RDP focus could not be released.");
+            return false;
         }
+
+        IsInteractive = false;
+        return true;
     }
 
     private static bool HasNativeFocus(IntPtr hwnd)
