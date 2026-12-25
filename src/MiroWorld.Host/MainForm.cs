@@ -68,6 +68,7 @@ internal sealed partial class MainForm : Form
         {
             RefreshWts();
             hotkey = new GlobalHotkeyManager(ToggleTaskView, Log);
+            hotkey.Register(2, Keys.T, () => _ = ToggleActiveProjectionOwnerAsync());
             StartUnityServices();
         };
         taskViewButton.Click += (_, _) => ToggleTaskView();

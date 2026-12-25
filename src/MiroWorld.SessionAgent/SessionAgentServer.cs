@@ -7,13 +7,15 @@ using MiroWorld.Windows;
 namespace MiroWorld.SessionAgent;
 
 public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISessionValidator sessionValidator,
-    Func<IReadOnlyList<WindowInfo>>? listWindows = null, IWindowFrameCapture? capture = null, IWindowInputInjector? inputInjector = null)
+    Func<IReadOnlyList<WindowInfo>>? listWindows = null, IWindowFrameCapture? capture = null, IWindowInputInjector? inputInjector = null,
+    IWindowIconProvider? iconProvider = null)
 {
     private readonly HandshakeResult identity = new(Environment.ProcessId, WtsChildSessionService.CurrentSessionId,
         WtsChildSessionService.CurrentUser.Value, typeof(SessionAgentServer).Assembly.GetName().Version!.ToString());
     private readonly Func<IReadOnlyList<WindowInfo>> enumerate = listWindows ?? (() => new WindowEnumerator().ListWindows());
     private readonly IWindowFrameCapture frameCapture = capture ?? new PrintWindowFrameCapture();
     private readonly IWindowInputInjector injector = inputInjector ?? new ChildWindowInputInjector(parentSessionId);
+    private readonly IWindowIconProvider windowIcons = iconProvider ?? new WindowIconProvider();
     private byte[] screenshotScratch = [];
     private readonly OwnershipCoordinator ownership = new();
     private readonly ConcurrentDictionary<long, ProjectionSession> projections = new();
@@ -43,6 +45,7 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         RpcAction.SendWindowInput => SendWindowInput(request),
         RpcAction.ResizeWindow => ResizeWindow(request),
         RpcAction.CaptureWindowPng => CaptureWindowPng(request),
+        RpcAction.GetWindowIcon => GetWindowIcon(request),
         RpcAction.Shutdown => Shutdown(request),
         _ => RpcResponse.Reject(request.Id, "Unknown RPC action.")
     };
@@ -97,6 +100,15 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         return injector.TryResizeWindow(window, width, height, out var error)
             ? RpcResponse.Ok(request.Id, new ResizeWindowResult(window.Hwnd, width, height))
             : RpcResponse.Reject(request.Id, "REJECTED: " + error);
+    }
+
+    private RpcResponse GetWindowIcon(RpcRequest request)
+    {
+        if (FindWindow(request.Hwnd) is not { } window)
+            return WindowNotFound(request);
+        var png = windowIcons.GetIconPng(window);
+        return RpcResponse.Ok(request.Id, new GetWindowIconResult(window.Hwnd,
+            png is null ? null : Convert.ToBase64String(png)));
     }
 
     private RpcResponse CaptureWindowPng(RpcRequest request)
