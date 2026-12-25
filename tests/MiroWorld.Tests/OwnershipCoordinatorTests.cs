@@ -65,8 +65,20 @@ public sealed class OwnershipCoordinatorTests
         var coordinator = new OwnershipCoordinator();
         coordinator.SetWindowOwner(100, 1000, OwnerRole.Agent);
         Assert.Equal(OwnerRole.Human, coordinator.SetInputOwner(OwnerRole.Human).InputHolder);
+        Assert.True(coordinator.IsGlobalHumanTakeover);
         Assert.Equal(OwnerRole.Human, coordinator.CurrentInputLease!.Holder);
+
+        // Window-level return or destruction must NOT downgrade or clear global Human takeover.
+        Assert.Equal(OwnerRole.Human, coordinator.SetWindowOwner(100, 1000, OwnerRole.Agent).InputHolder);
+        Assert.Equal(OwnerRole.Human, coordinator.CurrentInputLease!.Holder);
+        coordinator.ReconcileLiveWindows(new Dictionary<long, int>());
+        Assert.NotNull(coordinator.CurrentInputLease);
+        Assert.Equal(OwnerRole.Human, coordinator.CurrentInputLease!.Holder);
+        Assert.Null(coordinator.CurrentInputLease!.FocusedHwnd);
+
+        // Only explicit global release returns input to Agent.
         Assert.Equal(OwnerRole.Agent, coordinator.SetInputOwner(OwnerRole.Agent).InputHolder);
+        Assert.False(coordinator.IsGlobalHumanTakeover);
         Assert.Equal(OwnerRole.Agent, coordinator.CurrentInputLease!.Holder);
     }
 

@@ -10,6 +10,7 @@ public sealed class OwnershipCoordinator
     private readonly object gate = new();
     private readonly Dictionary<long, ApplicationLease> applications = new();
     private InputLease? input;
+    private bool globalHumanTakeover;
 
     public ApplicationLease? GetApplicationLease(long hwnd, int? expectedPid = null)
     {
@@ -26,8 +27,13 @@ public sealed class OwnershipCoordinator
         get { lock (gate) return input; }
     }
 
+    public bool IsGlobalHumanTakeover
+    {
+        get { lock (gate) return globalHumanTakeover; }
+    }
+
     // An explicit assignment by the trusted host can return a Human window to Agent.
-    // Returning a different window cannot steal the global input lease from Human.
+    // While globalHumanTakeover is active, no window-level operation may downgrade the Human InputLease.
     public SetWindowOwnerResult SetWindowOwner(long hwnd, int pid, OwnerRole owner)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(hwnd);
@@ -39,6 +45,14 @@ public sealed class OwnershipCoordinator
             var now = DateTimeOffset.UtcNow;
             if (!applications.TryGetValue(hwnd, out var lease) || lease.Pid != pid || lease.Owner != owner)
                 applications[hwnd] = new ApplicationLease(hwnd, pid, owner, now);
+            if (globalHumanTakeover)
+            {
+                var focused = owner == OwnerRole.Human
+                    ? hwnd
+                    : (input?.FocusedHwnd == hwnd ? FindRemainingHumanHwnd() : input?.FocusedHwnd);
+                input = new InputLease(OwnerRole.Human, focused, now);
+                return new SetWindowOwnerResult(hwnd, owner, OwnerRole.Human);
+            }
             if ((owner == OwnerRole.Human || input?.Holder != OwnerRole.Human || input.FocusedHwnd == hwnd) &&
                 (input?.Holder != owner || input.FocusedHwnd != hwnd))
                 input = new InputLease(owner, hwnd, now);
@@ -54,9 +68,16 @@ public sealed class OwnershipCoordinator
         lock (gate)
         {
             var now = DateTimeOffset.UtcNow;
-            input = holder == OwnerRole.Human
-                ? new InputLease(OwnerRole.Human, input?.FocusedHwnd, now)
-                : new InputLease(OwnerRole.Agent, null, now);
+            if (holder == OwnerRole.Human)
+            {
+                globalHumanTakeover = true;
+                input = new InputLease(OwnerRole.Human, input?.FocusedHwnd, now);
+            }
+            else
+            {
+                globalHumanTakeover = false;
+                input = new InputLease(OwnerRole.Agent, null, now);
+            }
             return new SetInputOwnerResult(input.Holder);
         }
     }
@@ -83,18 +104,13 @@ public sealed class OwnershipCoordinator
                  (applications.TryGetValue(focusedHwnd, out var focusedLease) && focusedLease.Pid != focusedPid) ||
                  (stale?.Contains(focusedHwnd) ?? false)))
             {
-                ApplicationLease? remainingHuman = null;
-                foreach (var lease in applications.Values)
-                {
-                    if (lease.Owner == OwnerRole.Human)
-                    {
-                        remainingHuman = lease;
-                        break;
-                    }
-                }
-                input = remainingHuman is not null
-                    ? new InputLease(OwnerRole.Human, remainingHuman.Hwnd, DateTimeOffset.UtcNow)
-                    : null;
+                var remainingHumanHwnd = FindRemainingHumanHwnd();
+                if (globalHumanTakeover)
+                    input = new InputLease(OwnerRole.Human, remainingHumanHwnd, DateTimeOffset.UtcNow);
+                else
+                    input = remainingHumanHwnd is { } hwnd
+                        ? new InputLease(OwnerRole.Human, hwnd, DateTimeOffset.UtcNow)
+                        : null;
             }
         }
     }
@@ -103,8 +119,17 @@ public sealed class OwnershipCoordinator
     {
         lock (gate)
         {
+            globalHumanTakeover = false;
             applications.Clear();
             input = null;
         }
+    }
+
+    private long? FindRemainingHumanHwnd()
+    {
+        foreach (var lease in applications.Values)
+            if (lease.Owner == OwnerRole.Human)
+                return lease.Hwnd;
+        return null;
     }
 }
