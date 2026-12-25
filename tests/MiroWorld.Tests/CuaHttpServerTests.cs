@@ -43,6 +43,12 @@ public sealed class CuaHttpServerTests
                 Assert.Empty(injector.Inputs);
 
                 http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", server.Token);
+                using (var unleased = await Action("""{"action":"click","x":3,"y":5}"""))
+                {
+                    Assert.Equal(HttpStatusCode.Conflict, unleased.StatusCode);
+                    Assert.Contains("no application lease", await unleased.Content.ReadAsStringAsync(budget.Token));
+                }
+                Assert.Empty(injector.Inputs);
                 using (var listed = await http.GetAsync("windows", budget.Token))
                 {
                     Assert.Equal(HttpStatusCode.OK, listed.StatusCode);

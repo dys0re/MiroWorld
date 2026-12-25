@@ -14,8 +14,9 @@ public sealed partial class SessionAgentPipeTests
         var injector = new TestInputInjector();
         var name = $"MiroWorld-test-{Guid.NewGuid():N}";
         var session = WtsChildSessionService.CurrentSessionId;
-        var server = new SessionAgentServer(name, session, new NamedPipeSessionValidator(), () => [TestWindow],
-            new TestCapture(), injector).RunAsync(budget.Token);
+        var pid = TestWindow.Pid;
+        var server = new SessionAgentServer(name, session, new NamedPipeSessionValidator(),
+            () => [TestWindow with { Pid = Volatile.Read(ref pid) }], new TestCapture(), injector).RunAsync(budget.Token);
         try
         {
             using var rpc = await new NamedPipeRpcClient(name, session).ConnectAsync(CallTimeout, budget.Token);
@@ -28,10 +29,16 @@ public sealed partial class SessionAgentPipeTests
                 hwnd: TestWindow.Hwnd, width: width, height: height));
 
             Assert.StartsWith("NOT_FOUND:", (await Input(OwnerRole.Agent, long.MaxValue)).Error);
+            Assert.StartsWith("CONFLICT:", (await Input(OwnerRole.Agent)).Error);
             Assert.StartsWith("CONFLICT:", (await Input(OwnerRole.Human)).Error);
             Assert.StartsWith("CONFLICT:", (await Resize(640, 480)).Error);
             Assert.Empty(injector.Inputs);
+            Assert.Equal(TestWindow, Assert.Single((await Send(RpcRequest.Create(RpcAction.ListWindows)))
+                .ReadResult<ListWindowsResult>().Windows));
             Assert.True((await Input(OwnerRole.Agent)).ReadResult<SendWindowInputResult>().Executed);
+            Volatile.Write(ref pid, TestWindow.Pid + 1);
+            Assert.StartsWith("CONFLICT:", (await Input(OwnerRole.Agent)).Error);
+            Assert.Single(injector.Inputs);
             Assert.Equal(OwnerRole.Human, (await Assign(OwnerRole.Human)).ReadResult<SetWindowOwnerResult>().Owner);
             Assert.StartsWith("CONFLICT:", (await Input(OwnerRole.Agent)).Error);
             Assert.True((await Input(OwnerRole.Human)).ReadResult<SendWindowInputResult>().Executed);

@@ -22,18 +22,34 @@ public sealed class OwnershipCoordinator
         }
     }
 
+    public ApplicationLease EnsureWindowLease(long hwnd, int pid, OwnerRole initialOwner = OwnerRole.Agent)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(hwnd);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pid);
+        if (!Enum.IsDefined(initialOwner))
+            throw new ArgumentOutOfRangeException(nameof(initialOwner));
+        lock (gate)
+        {
+            if (!applications.TryGetValue(hwnd, out var lease) || lease.Pid != pid)
+                applications[hwnd] = lease = new ApplicationLease(hwnd, pid, initialOwner, DateTimeOffset.UtcNow);
+            return lease;
+        }
+    }
+
     public bool CanExecuteInput(long hwnd, int pid, OwnerRole actor, out string reason)
     {
         lock (gate)
         {
-            var humanWindow = applications.TryGetValue(hwnd, out var lease) && lease.Pid == pid && lease.Owner == OwnerRole.Human;
+            applications.TryGetValue(hwnd, out var lease);
             var humanInput = globalHumanTakeover || input?.Holder == OwnerRole.Human;
             reason = actor switch
             {
-                OwnerRole.Human when !humanWindow => "The target window is not leased to Human.",
+                OwnerRole.Human when lease is null || lease.Pid != pid || lease.Owner != OwnerRole.Human => "The target window is not leased to Human.",
                 OwnerRole.Human when !humanInput => "Human does not hold the input lease.",
                 OwnerRole.Agent when humanInput => "Human holds the input lease.",
-                OwnerRole.Agent when humanWindow => "The target window is leased to Human.",
+                OwnerRole.Agent when lease is null => "The target window has no application lease.",
+                OwnerRole.Agent when lease.Pid != pid => "The target window PID does not match its application lease.",
+                OwnerRole.Agent when lease.Owner != OwnerRole.Agent => "The target window is not leased to Agent.",
                 OwnerRole.Human or OwnerRole.Agent => string.Empty,
                 _ => "Invalid actor."
             };

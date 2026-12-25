@@ -33,8 +33,7 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         RpcAction.Handshake => RpcResponse.Ok(request.Id, identity),
         RpcAction.Heartbeat => RpcResponse.Ok(request.Id, new HeartbeatResult(DateTimeOffset.UtcNow, identity.SessionId)),
         RpcAction.LaunchApp => Launch(request),
-        RpcAction.ListWindows => RpcResponse.Ok(request.Id, new ListWindowsResult(EnumerateAndReconcile().Select(window =>
-            window with { Owner = ownership.GetApplicationLease(window.Hwnd, window.Pid)?.Owner ?? OwnerRole.Agent }).ToArray())),
+        RpcAction.ListWindows => RpcResponse.Ok(request.Id, new ListWindowsResult(EnumerateAndReconcile())),
         RpcAction.StartProjection => StartProjection(request),
         RpcAction.StopProjection => request.Hwnd is > 0 and var hwnd
             ? RpcResponse.Ok(request.Id, new StopProjectionResult(hwnd, StopProjection(hwnd)))
@@ -48,7 +47,10 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         _ => RpcResponse.Reject(request.Id, "Unknown RPC action.")
     };
 
-    private IReadOnlyList<WindowInfo> EnumerateAndReconcile()
+    private IReadOnlyList<WindowInfo> EnumerateAndReconcile() => ReconcileLiveWindows().Select(window =>
+        window with { Owner = ownership.EnsureWindowLease(window.Hwnd, window.Pid, OwnerRole.Agent).Owner }).ToArray();
+
+    private IReadOnlyList<WindowInfo> ReconcileLiveWindows()
     {
         var windows = enumerate();
         var live = new Dictionary<long, int>(windows.Count);
@@ -63,8 +65,9 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         return windows;
     }
 
+    // Looking up an action target must not register a new or reused HWND.
     private WindowInfo? FindWindow(long? hwnd) => hwnd is > 0
-        ? EnumerateAndReconcile().FirstOrDefault(window => window.Hwnd == hwnd)
+        ? ReconcileLiveWindows().FirstOrDefault(window => window.Hwnd == hwnd)
         : null;
 
     // The pipe dispatch loop is serial: no lease transition can interleave with the native call.
