@@ -7,6 +7,52 @@ namespace MiroWorld.Tests;
 
 public sealed partial class SessionAgentPipeTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WindowIconRpcValidatesHwndAndRoundTripsOptionalPng(bool hasIcon)
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var bitmap = new System.Drawing.Bitmap(32, 32);
+        using var stream = new MemoryStream();
+        bitmap.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
+        var provider = new TestIconProvider(hasIcon ? stream.ToArray() : null);
+        var name = $"MiroWorld-test-{Guid.NewGuid():N}";
+        var session = WtsChildSessionService.CurrentSessionId;
+        var server = new SessionAgentServer(name, session, new NamedPipeSessionValidator(), () => [TestWindow],
+            iconProvider: provider).RunAsync(budget.Token);
+        try
+        {
+            using var rpc = await new NamedPipeRpcClient(name, session).ConnectAsync(CallTimeout, budget.Token);
+            Task<RpcResponse> GetIcon(long? hwnd) => rpc.SendAsync(RpcRequest.Create(RpcAction.GetWindowIcon, hwnd: hwnd),
+                CallTimeout, budget.Token);
+
+            foreach (var invalid in new long?[] { null, 0, -1 })
+                Assert.StartsWith("INVALID:", (await GetIcon(invalid)).Error);
+            Assert.StartsWith("NOT_FOUND:", (await GetIcon(long.MaxValue)).Error);
+            Assert.Empty(provider.Windows);
+            var result = (await GetIcon(TestWindow.Hwnd)).ReadResult<GetWindowIconResult>();
+            Assert.Equal(TestWindow.Hwnd, result.Hwnd);
+            Assert.Equal(TestWindow, Assert.Single(provider.Windows));
+            if (hasIcon)
+                Assert.Equal(stream.ToArray(), Convert.FromBase64String(Assert.IsType<string>(result.IconPngBase64)));
+            else
+                Assert.Null(result.IconPngBase64);
+        }
+        finally { await StopAsync(server, budget); }
+    }
+
+    private sealed class TestIconProvider(byte[]? png) : IWindowIconProvider
+    {
+        public ConcurrentQueue<WindowInfo> Windows { get; } = new();
+
+        public byte[]? GetIconPng(WindowInfo window)
+        {
+            Windows.Enqueue(window);
+            return png;
+        }
+    }
+
     [Fact]
     public async Task InputAndResizeArbitrateEveryRequestAndPropagateNativeRejection()
     {

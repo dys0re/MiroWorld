@@ -8,46 +8,63 @@ namespace MiroWorld.Host;
 
 internal sealed class ProjectedWindowForm : Form
 {
+    private const int WmNcCalcSize = 0x0083, WmNcHitTest = 0x0084, WmNcLeftDown = 0x00A1;
+    private const int HtClient = 1, HtCaption = 2;
+    private readonly string appId;
     private readonly IFrameTransport channel;
     private readonly System.Windows.Forms.Timer refresh = new() { Interval = 67 };
-    private readonly FramePanel surface = new() { Dock = DockStyle.Fill };
-    private readonly Label badge = new() { AutoSize = true, Padding = new Padding(8, 7, 8, 7) };
-    private readonly Button toggle = new() { AutoSize = true };
-    private byte[] scratch = [];
-    private uint? sequence;
-    public OwnerRole OwnerRole { get; private set; }
-    public event Action? ToggleOwner;
-    public event Action<WindowInputEvent>? InputEvent;
-    public event Action<int, int>? ResizeRequested;
+    private readonly TaskbarUnityBridge taskbar = new();
     private readonly HashSet<MouseButtons> heldButtons = [];
     private readonly HashSet<Keys> forwardedKeys = [];
+    private Bitmap? bitmap;
+    private Icon? windowIcon;
+    private byte[] scratch = [];
+    private uint? sequence;
     private long lastMove;
     private Size resizeStart;
+    private Size frameBeforeResize;
+    private long pendingResize;
+    private bool inSizeMove;
+    private bool disposed;
     private char? highSurrogate;
+
+    public OwnerRole OwnerRole { get; private set; }
+    public event Action? ToggleOwner;
+    public event Action? OpenTaskView;
+    public event Action<WindowInputEvent>? InputEvent;
+    public event Action<int, int>? ResizeRequested;
 
     public ProjectedWindowForm(WindowInfo window, IFrameTransport channel)
     {
         this.channel = channel;
-        Text = $"{window.Title} - MiroWorld Projection";
-        ClientSize = new Size(Math.Clamp(window.Width, 450, 1080), Math.Clamp(window.Height, 260, 720));
-        MinimumSize = new Size(420, 210);
+        appId = $"MiroWorld.Projection.P{Environment.ProcessId}.W{window.Hwnd:X}";
+        AutoScaleMode = AutoScaleMode.None;
+        FormBorderStyle = FormBorderStyle.None;
+        Text = window.Title;
+        Size = new Size(window.Width, window.Height);
         StartPosition = FormStartPosition.CenterScreen;
         ShowInTaskbar = true;
-        var toolbar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, BackColor = Color.WhiteSmoke };
-        var caption = new Label { Text = window.Title, AutoEllipsis = true, Size = new Size(190, 28),
-            TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(8, 0, 0, 0), UseMnemonic = false };
-        var close = new Button { Text = "关闭投射", AutoSize = true };
-        toolbar.Controls.AddRange([caption, badge, toggle, close]);
-        Controls.Add(surface);
-        Controls.Add(toolbar);
-        toggle.Click += (_, _) => ToggleOwner?.Invoke();
-        close.Click += (_, _) => Close();
-        surface.MouseMove += (_, e) => ForwardMouse(InputEventKind.MouseMove, e);
-        surface.MouseDown += (_, e) => ForwardMouse(InputEventKind.MouseDown, e);
-        surface.MouseUp += (_, e) => ForwardMouse(InputEventKind.MouseUp, e);
-        surface.MouseWheel += (_, e) => ForwardMouse(InputEventKind.MouseWheel, e);
-        surface.KeyDown += (_, e) => ForwardKeyDown(e);
-        surface.KeyUp += (_, e) =>
+        DoubleBuffered = true;
+        ResizeRedraw = true;
+        BackColor = Color.FromArgb(24, 27, 32);
+        taskbar.ToggleOwner += () => ToggleOwner?.Invoke();
+        taskbar.OpenTaskView += () => OpenTaskView?.Invoke();
+        taskbar.CloseProjection += Close;
+        MouseMove += (_, e) => ForwardMouse(InputEventKind.MouseMove, e);
+        MouseDown += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left && (ModifierKeys & Keys.Alt) != 0)
+            {
+                ReleaseCapture();
+                SendMessage(Handle, WmNcLeftDown, HtCaption, 0);
+                return;
+            }
+            ForwardMouse(InputEventKind.MouseDown, e);
+        };
+        MouseUp += (_, e) => ForwardMouse(InputEventKind.MouseUp, e);
+        MouseWheel += (_, e) => ForwardMouse(InputEventKind.MouseWheel, e);
+        KeyDown += (_, e) => ForwardKeyDown(e);
+        KeyUp += (_, e) =>
         {
             if (OwnerRole == OwnerRole.Human && forwardedKeys.Remove(e.KeyCode))
             {
@@ -55,16 +72,121 @@ internal sealed class ProjectedWindowForm : Form
                 InputEvent?.Invoke(new(InputEventKind.KeyUp, OwnerRole.Human, VirtualKey: (ushort)e.KeyCode));
             }
         };
-        surface.KeyPress += (_, e) => ForwardText(e);
-        ResizeBegin += (_, _) => resizeStart = surface.ClientSize;
+        KeyPress += (_, e) => ForwardText(e);
+        ResizeBegin += (_, _) =>
+        {
+            resizeStart = ClientSize;
+            inSizeMove = true;
+        };
         ResizeEnd += (_, _) =>
         {
-            if (OwnerRole == OwnerRole.Human && WindowState == FormWindowState.Normal && surface.ClientSize != resizeStart)
-                ResizeRequested?.Invoke(Math.Clamp(surface.Width, 160, 3840), Math.Clamp(surface.Height, 120, 2160));
+            inSizeMove = false;
+            if (OwnerRole == OwnerRole.Human && WindowState == FormWindowState.Normal && ClientSize != resizeStart)
+            {
+                frameBeforeResize = bitmap?.Size ?? Size.Empty;
+                pendingResize = Stopwatch.GetTimestamp();
+                ResizeRequested?.Invoke(Math.Clamp(ClientSize.Width, 160, 3840), Math.Clamp(ClientSize.Height, 120, 2160));
+            }
         };
         SetOwnerRole(window.Owner);
         refresh.Tick += (_, _) => ReadFrame();
         refresh.Start();
+    }
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            cp.ExStyle |= 0x00040000; // WS_EX_APPWINDOW
+            cp.Style |= 0x00040000 | 0x00080000 | 0x00020000; // THICKFRAME | SYSMENU | MINIMIZEBOX
+            return cp;
+        }
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        TaskbarUnityBridge.SetAppUserModelId(Handle, appId);
+        // Windows 11 shell decorations; unsupported attributes safely return a failing HRESULT.
+        DwmSetWindowAttribute(Handle, 34, 0xFFFFFFFEu, sizeof(uint)); // DWMWA_BORDER_COLOR / DWMWA_COLOR_NONE
+        DwmSetWindowAttribute(Handle, 33, 1, sizeof(uint)); // DWMWA_WINDOW_CORNER_PREFERENCE / DWMWCP_DONOTROUND
+        ApplyIcon();
+    }
+
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        taskbar.DetachWindow();
+        base.OnHandleDestroyed(e);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WmNcCalcSize)
+        {
+            m.Result = 0; // Keep the native sizing behavior, but make the entire HWND client area.
+            return;
+        }
+        if (m.Msg == WmNcHitTest && WindowState == FormWindowState.Normal)
+        {
+            var packed = unchecked((int)(long)m.LParam);
+            var point = PointToClient(new Point((short)packed, (short)(packed >> 16)));
+            m.Result = (ModifierKeys & Keys.Alt) == 0 ? HitTest(point, ClientSize) : HtClient;
+            return;
+        }
+        if (taskbar.ProcessMessage(m.HWnd, m.Msg, m.WParam))
+            return;
+        base.WndProc(ref m);
+    }
+
+    internal static int HitTest(Point point, Size size)
+    {
+        var x = point.X < Math.Min(6, size.Width / 2) ? -1 : point.X >= size.Width - 6 ? 1 : 0;
+        var y = point.Y < Math.Min(6, size.Height / 2) ? -1 : point.Y >= size.Height - 6 ? 1 : 0;
+        return (x, y) switch
+        {
+            (-1, -1) => 13, (0, -1) => 12, (1, -1) => 14,
+            (-1, 0) => 10, (1, 0) => 11,
+            (-1, 1) => 16, (0, 1) => 15, (1, 1) => 17,
+            _ => HtClient
+        };
+    }
+
+    protected override bool IsInputKey(Keys keyData) => true;
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData != (Keys.Control | Keys.Alt | Keys.T))
+            return base.ProcessCmdKey(ref msg, keyData);
+        if (((long)msg.LParam & (1L << 30)) == 0) // Ignore auto-repeat, like MOD_NOREPEAT.
+            ToggleOwner?.Invoke();
+        return true;
+    }
+
+    // The incoming icon is owned by this form; null means update the title only.
+    public void UpdateWindowMetadata(string title, Icon? icon)
+    {
+        if (disposed)
+        {
+            icon?.Dispose();
+            return;
+        }
+        if (Text != title)
+            Text = title;
+        if (icon is null || ReferenceEquals(icon, windowIcon))
+            return;
+        var previous = windowIcon;
+        windowIcon = icon;
+        ApplyIcon();
+        previous?.Dispose();
+    }
+
+    private void ApplyIcon()
+    {
+        if (windowIcon is null || !IsHandleCreated)
+            return;
+        SendMessage(Handle, 0x0080, 1, windowIcon.Handle); // WM_SETICON / ICON_BIG
+        SendMessage(Handle, 0x0080, 0, windowIcon.Handle); // WM_SETICON / ICON_SMALL
     }
 
     public void SetOwnerRole(OwnerRole role)
@@ -75,19 +197,18 @@ internal sealed class ProjectedWindowForm : Form
             heldButtons.Clear();
             forwardedKeys.Clear();
             highSurrogate = null;
-            surface.Capture = false;
+            Capture = false;
         }
-        badge.Text = role == OwnerRole.Human ? "Human - Interactive" : "Agent - READ ONLY";
-        badge.BackColor = role == OwnerRole.Human ? Color.PeachPuff : Color.Gold;
-        toggle.Text = role == OwnerRole.Human ? "归还 Agent" : "接管";
+        taskbar.UpdateOwnerState(role);
+        Invalidate();
     }
 
     private void ForwardMouse(InputEventKind kind, MouseEventArgs e)
     {
         if (OwnerRole != OwnerRole.Human)
             return;
-        var rect = surface.ImageBounds;
-        if (rect.IsEmpty || (!rect.Contains(e.Location) && (heldButtons.Count == 0 ||
+        var rect = ClientRectangle;
+        if (bitmap is null || rect.Width <= 0 || rect.Height <= 0 || (!rect.Contains(e.Location) && (heldButtons.Count == 0 ||
             kind is InputEventKind.MouseDown or InputEventKind.MouseWheel)))
             return;
         var button = e.Button switch
@@ -108,19 +229,25 @@ internal sealed class ProjectedWindowForm : Form
             case InputEventKind.MouseDown:
                 if (button is null || !heldButtons.Add(e.Button))
                     return;
-                surface.Focus();
-                surface.Capture = true;
+                Focus();
+                Capture = true;
                 break;
             case InputEventKind.MouseUp:
                 if (button is null || !heldButtons.Remove(e.Button))
                     return;
-                surface.Capture = heldButtons.Count > 0;
+                Capture = heldButtons.Count > 0;
                 break;
         }
-        var nx = Math.Clamp((double)(e.X - rect.Left) / Math.Max(1, rect.Width - 1), 0, 1);
-        var ny = Math.Clamp((double)(e.Y - rect.Top) / Math.Max(1, rect.Height - 1), 0, 1);
-        InputEvent?.Invoke(new(kind, OwnerRole.Human, nx, ny, Button: button, WheelDelta: e.Delta));
+        var (nx, ny) = NormalizePoint(e.Location, ClientSize);
+        // Also send exact pixels because the existing M3 normalized-only input uses length - 1.
+        var x = Math.Clamp(bitmap.Width == rect.Width ? e.X : (int)(nx * bitmap.Width), 0, bitmap.Width - 1);
+        var y = Math.Clamp(bitmap.Height == rect.Height ? e.Y : (int)(ny * bitmap.Height), 0, bitmap.Height - 1);
+        InputEvent?.Invoke(new(kind, OwnerRole.Human, nx, ny, x, y, button, WheelDelta: e.Delta));
     }
+
+    internal static (double X, double Y) NormalizePoint(Point point, Size client) =>
+        (Math.Clamp((double)point.X / Math.Max(1, client.Width), 0, 1),
+         Math.Clamp((double)point.Y / Math.Max(1, client.Height), 0, 1));
 
     private void ForwardKeyDown(KeyEventArgs e)
     {
@@ -155,93 +282,82 @@ internal sealed class ProjectedWindowForm : Form
             InputEvent?.Invoke(new(InputEventKind.TextInput, OwnerRole.Human, Text: string.Concat(h, e.KeyChar)));
     }
 
-    private void ReadFrame()
+    internal void ReadFrame()
     {
         if (channel.TryReadFrame(ref scratch, out var frame, ref sequence))
-            surface.UpdateFrame(frame, scratch);
+            UpdateFrame(frame);
+        if (bitmap is null || inSizeMove || WindowState != FormWindowState.Normal)
+            return;
+        if (pendingResize != 0 && bitmap.Size == frameBeforeResize &&
+            Stopwatch.GetElapsedTime(pendingResize) < TimeSpan.FromMilliseconds(750))
+            return; // Avoid snapping back to a frame captured before the resize RPC.
+        pendingResize = 0;
+        if (ClientSize != bitmap.Size)
+            Size = bitmap.Size; // WM_NCCALCSIZE makes native window size equal to client size.
+    }
+
+    private void UpdateFrame(FrameInfo frame)
+    {
+        if (bitmap is null || bitmap.Width != frame.Width || bitmap.Height != frame.Height)
+        {
+            var replacement = new Bitmap(frame.Width, frame.Height, PixelFormat.Format32bppRgb);
+            bitmap?.Dispose();
+            bitmap = replacement;
+        }
+        var bits = bitmap.LockBits(new Rectangle(0, 0, frame.Width, frame.Height), ImageLockMode.WriteOnly, bitmap.PixelFormat);
+        try
+        {
+            if (bits.Stride == frame.Stride && bits.Stride == frame.Width * 4)
+                Marshal.Copy(scratch, 0, bits.Scan0, frame.Stride * frame.Height);
+            else
+                for (var row = 0; row < frame.Height; row++)
+                    Marshal.Copy(scratch, row * frame.Stride, bits.Scan0 + row * bits.Stride, frame.Width * 4);
+        }
+        finally { bitmap.UnlockBits(bits); }
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        if (bitmap is { } frame)
+            e.Graphics.DrawImage(frame, ClientRectangle, 0, 0, frame.Width, frame.Height, GraphicsUnit.Pixel);
+        else
+            TextRenderer.DrawText(e.Graphics, "正在等待子会话窗口帧…", Font, ClientRectangle, Color.WhiteSmoke,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        if (OwnerRole == OwnerRole.Agent)
+        {
+            var width = ClientSize.Width;
+            var height = ClientSize.Height;
+            e.Graphics.FillRectangle(Brushes.Cyan, 0, 0, width, 2);
+            e.Graphics.FillRectangle(Brushes.Cyan, 0, height - 2, width, 2);
+            e.Graphics.FillRectangle(Brushes.Cyan, 0, 0, 2, height);
+            e.Graphics.FillRectangle(Brushes.Cyan, width - 2, 0, 2, height);
+        }
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        if (disposing && !disposed)
         {
+            disposed = true;
             refresh.Dispose();
-            channel.Dispose();
-        }
-        base.Dispose(disposing);
-    }
-
-    private sealed class FramePanel : Panel
-    {
-        private Bitmap? bitmap;
-
-        public FramePanel()
-        {
-            SetStyle(ControlStyles.Selectable, true);
-            TabStop = true;
-            DoubleBuffered = true;
-            ResizeRedraw = true;
-            BackColor = Color.FromArgb(24, 27, 32);
-        }
-
-        protected override bool IsInputKey(Keys keyData) => true;
-
-        public Rectangle ImageBounds
-        {
-            get
+            taskbar.Dispose();
+            try { base.Dispose(true); }
+            finally
             {
-                if (bitmap is null || Width <= 0 || Height <= 0)
-                    return Rectangle.Empty;
-                var scale = Math.Min((double)Width / bitmap.Width, (double)Height / bitmap.Height);
-                var w = Math.Max(1, (int)(bitmap.Width * scale));
-                var h = Math.Max(1, (int)(bitmap.Height * scale));
-                return new Rectangle((Width - w) / 2, (Height - h) / 2, w, h);
-            }
-        }
-
-        public void UpdateFrame(FrameInfo frame, byte[] data)
-        {
-            if (bitmap is null || bitmap.Width != frame.Width || bitmap.Height != frame.Height)
-            {
-                var replacement = new Bitmap(frame.Width, frame.Height, PixelFormat.Format32bppRgb);
+                windowIcon?.Dispose();
                 bitmap?.Dispose();
-                bitmap = replacement;
+                channel.Dispose();
             }
-            var bits = bitmap.LockBits(new Rectangle(0, 0, frame.Width, frame.Height), ImageLockMode.WriteOnly, bitmap.PixelFormat);
-            try
-            {
-                if (bits.Stride == frame.Stride && bits.Stride == frame.Width * 4)
-                    Marshal.Copy(data, 0, bits.Scan0, frame.Stride * frame.Height);
-                else
-                    for (var row = 0; row < frame.Height; row++)
-                        Marshal.Copy(data, row * frame.Stride, bits.Scan0 + row * bits.Stride, frame.Width * 4);
-            }
-            finally { bitmap.UnlockBits(bits); }
-            Invalidate();
         }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            base.OnPaint(e);
-            if (bitmap is null)
-            {
-                TextRenderer.DrawText(e.Graphics, "正在等待子会话窗口帧…", Font, ClientRectangle, Color.WhiteSmoke,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-                return;
-            }
-            var bounds = ImageBounds;
-            if (!bounds.IsEmpty)
-                e.Graphics.DrawImage(bitmap, bounds);
-        }
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing)
-            {
-                bitmap?.Dispose();
-                bitmap = null;
-            }
+        else
             base.Dispose(disposing);
-        }
     }
+
+    [DllImport("user32.dll")] private static extern bool ReleaseCapture();
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern nint SendMessage(nint hwnd, uint message, nint wParam, nint lParam);
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(nint hwnd, uint attribute, in uint value, int size);
 }

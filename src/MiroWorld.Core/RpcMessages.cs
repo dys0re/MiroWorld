@@ -4,7 +4,7 @@ using System.Text.Json.Serialization;
 
 namespace MiroWorld.Core;
 
-public enum RpcAction { Handshake, Heartbeat, LaunchApp, Shutdown, ListWindows, StartProjection, StopProjection, SetWindowOwner, SetInputOwner, SendWindowInput, ResizeWindow, CaptureWindowPng }
+public enum RpcAction { Handshake, Heartbeat, LaunchApp, Shutdown, ListWindows, StartProjection, StopProjection, SetWindowOwner, SetInputOwner, SendWindowInput, ResizeWindow, CaptureWindowPng, GetWindowIcon }
 
 public enum InputEventKind { MouseMove, MouseDown, MouseUp, MouseWheel, KeyDown, KeyUp, TextInput, Click, DoubleClick }
 public enum MouseButtonKind { Left, Right, Middle }
@@ -28,6 +28,7 @@ public sealed record WindowInputEvent([property: JsonRequired] InputEventKind Ki
 
 public sealed record SendWindowInputResult(long Hwnd, bool Executed);
 public sealed record ResizeWindowResult(long Hwnd, int Width, int Height);
+public sealed record GetWindowIconResult(long Hwnd, string? IconPngBase64);
 public sealed record CaptureWindowPngResult(long Hwnd, int Width, int Height, string PngBase64);
 
 public sealed record RpcRequest([property: JsonRequired] Guid Id,

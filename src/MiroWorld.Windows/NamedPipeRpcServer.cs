@@ -27,7 +27,7 @@ public sealed class NamedPipeRpcServer(string pipeName, int parentSessionId, ISe
                     var request = await RpcMessages.ReadAsync<RpcRequest>(pipe, deadline.Token).ConfigureAwait(false);
                     if (request is null)
                         break;
-                    var windowAction = request.Action is RpcAction.StartProjection or RpcAction.StopProjection or RpcAction.SetWindowOwner or RpcAction.SendWindowInput or RpcAction.ResizeWindow or RpcAction.CaptureWindowPng;
+                    var windowAction = request.Action is RpcAction.StartProjection or RpcAction.StopProjection or RpcAction.SetWindowOwner or RpcAction.SendWindowInput or RpcAction.ResizeWindow or RpcAction.CaptureWindowPng or RpcAction.GetWindowIcon;
                     var response = request.Id == Guid.Empty || (request.Action != RpcAction.LaunchApp && request.AppKey is not null) ||
                         (!windowAction && request.Hwnd is not null) || (request.Action is not (RpcAction.SetWindowOwner or RpcAction.SetInputOwner) && request.Owner is not null) ||
                         (request.Action != RpcAction.SendWindowInput && request.Input is not null) ||

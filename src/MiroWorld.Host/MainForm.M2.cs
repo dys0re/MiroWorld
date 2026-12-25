@@ -12,6 +12,7 @@ internal sealed partial class MainForm
     private readonly Dictionary<long, ProjectedWindowForm> projections = new();
     private readonly WindowEnumerator windowEnumerator = new();
     private NamedPipeRpcConnection? agentConnection;
+    private readonly LinkedList<long> projectionActivation = new();
     private AgentTaskViewForm? taskView;
     private GlobalHotkeyManager? hotkey;
     private bool heartbeatInFlight;
@@ -97,6 +98,7 @@ internal sealed partial class MainForm
         foreach (var form in projections.Values.ToArray())
             form.Close();
         projections.Clear();
+        projectionActivation.Clear();
         taskView?.Close();
     }
 
@@ -139,7 +141,15 @@ internal sealed partial class MainForm
         if (heartbeatInFlight || agentConnection is not { } rpc)
             return;
         heartbeatInFlight = true;
-        try { VerifyHeartbeat(await SendAgentAsync(rpc, RpcRequest.Create(RpcAction.Heartbeat))); }
+        try
+        {
+            VerifyHeartbeat(await SendAgentAsync(rpc, RpcRequest.Create(RpcAction.Heartbeat)));
+            if (projections.Count > 0)
+            {
+                var response = await SendAgentAsync(rpc, RpcRequest.Create(RpcAction.ListWindows));
+                SyncProjectionMetadata(response.ReadResult<ListWindowsResult>().Windows, syncOwner: false);
+            }
+        }
         catch (Exception ex) when (IsOperational(ex) || ex is OperationCanceledException)
         {
             if (agentConnection == rpc)
@@ -160,6 +170,17 @@ internal sealed partial class MainForm
             current.Close();
             return;
         }
+        OpenTaskView();
+    }
+
+    private void OpenTaskView()
+    {
+        if (taskView is { } existing)
+        {
+            existing.Activate();
+            return;
+        }
+
         var screen = consoleBounds is { } saved ? Screen.FromRectangle(saved) : Screen.FromControl(this);
         var form = new AgentTaskViewForm(screen.WorkingArea);
         taskView = form;
@@ -186,15 +207,64 @@ internal sealed partial class MainForm
             if (taskView == form && !form.IsDisposed)
             {
                 var windows = response.ReadResult<ListWindowsResult>().Windows;
-                foreach (var window in windows)
-                    if (projections.TryGetValue(window.Hwnd, out var projected))
-                        projected.SetOwnerRole(window.Owner);
+                SyncProjectionMetadata(windows, syncOwner: true);
                 form.SetWindows(desktop, windows, "投射窗仅供观察；接管与归还仅更改租约。");
             }
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) when (IsOperational(ex)) { Log($"Task View: {ex.Message}"); }
     }
+
+    private void SyncProjectionMetadata(IReadOnlyList<WindowInfo> windows, bool syncOwner)
+    {
+        foreach (var window in windows)
+        {
+            if (!projections.TryGetValue(window.Hwnd, out var form))
+                continue;
+            form.UpdateWindowMetadata(window.Title, null);
+            if (syncOwner)
+                form.SetOwnerRole(window.Owner);
+        }
+    }
+
+    private Task ToggleActiveProjectionOwnerAsync() => RunProjectionActionAsync(() =>
+    {
+        if (projectionActivation.First is { } active && projections.TryGetValue(active.Value, out var form))
+            return ToggleOwnerAsync(active.Value, form.OwnerRole);
+        return Task.CompletedTask;
+    });
+
+    private async Task<Icon?> GetProjectionIconAsync(NamedPipeRpcConnection rpc, long hwnd)
+    {
+        try
+        {
+            var reply = await SendAgentAsync(rpc, RpcRequest.Create(RpcAction.GetWindowIcon, hwnd: hwnd));
+            if (!reply.Success)
+                return null;
+            var result = reply.ReadResult<GetWindowIconResult>();
+            if (result.Hwnd != hwnd || result.IconPngBase64 is not { } png)
+                return null;
+            using var stream = new MemoryStream(Convert.FromBase64String(png));
+            using var bitmap = new Bitmap(stream);
+            if (bitmap.Size != new Size(32, 32))
+                return null;
+            var handle = bitmap.GetHicon();
+            try
+            {
+                using var borrowed = Icon.FromHandle(handle);
+                return (Icon)borrowed.Clone();
+            }
+            finally { DestroyIcon(handle); }
+        }
+        catch (Exception ex) when (IsOperational(ex) || ex is ArgumentException or FormatException)
+        {
+            Log($"Projection icon: {ex.Message}");
+            return null;
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool DestroyIcon(nint handle);
 
     private async Task RunProjectionActionAsync(Func<Task> action)
     {
@@ -228,6 +298,10 @@ internal sealed partial class MainForm
             channel = SharedMemoryFrameChannel.OpenReader(projection.ChannelPath, projection.CapacityBytes);
             form = new ProjectedWindowForm(window, channel);
             channel = null;
+            form.UpdateWindowMetadata(window.Title, await GetProjectionIconAsync(rpc, window.Hwnd));
+            if (agentConnection != rpc)
+                throw new OperationCanceledException();
+            form.OpenTaskView += OpenTaskView;
             form.ToggleOwner += async () => await RunProjectionActionAsync(() => ToggleOwnerAsync(window.Hwnd, form.OwnerRole));
             var moveInFlight = false;
             form.InputEvent += async input =>
@@ -243,16 +317,24 @@ internal sealed partial class MainForm
             form.ResizeRequested += async (width, height) => await ForwardProjectionAsync(rpc,
                 RpcRequest.Create(RpcAction.ResizeWindow, hwnd: window.Hwnd, width: width, height: height));
             projections.Add(window.Hwnd, form);
-            form.Show(); // No owner: a normal independent taskbar and Alt+Tab window.
+            projectionActivation.AddLast(window.Hwnd);
+            form.Activated += (_, _) =>
+            {
+                projectionActivation.Remove(window.Hwnd);
+                projectionActivation.AddFirst(window.Hwnd);
+            };
             form.FormClosed += async (_, _) =>
             {
                 projections.Remove(window.Hwnd);
+                projectionActivation.Remove(window.Hwnd);
                 await StopProjectionAsync(rpc, window.Hwnd);
             };
+            form.Show(); // No owner: a normal independent taskbar and Alt+Tab window.
         }
         catch
         {
             projections.Remove(window.Hwnd);
+            projectionActivation.Remove(window.Hwnd);
             form?.Dispose();
             channel?.Dispose();
             await StopProjectionAsync(rpc, window.Hwnd);
