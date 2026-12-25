@@ -50,28 +50,16 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
                 int left = GetSystemMetrics(76), top = GetSystemMetrics(77);
                 int width = GetSystemMetrics(78), height = GetSystemMetrics(79);
                 if (point.X < left || (long)point.X >= (long)left + width ||
-                    point.Y < top || (long)point.Y >= (long)top + height ||
-                    GetAncestor(WindowFromPoint(point), 2) != hwnd) // GA_ROOT; do not click overlaid windows.
+                    point.Y < top || (long)point.Y >= (long)top + height)
                     return Fail("The target point is not on the visible target window.", out error);
+                var hit = WindowFromPoint(point);
+                if (hit == 0 || !IsOwnedTargetHit(hwnd, GetAncestor(hit, 2), GetAncestor(hit, 3),
+                        WindowEnumerator.IsSameProcess(hit, window.Pid))) // GA_ROOT, GA_ROOTOWNER
+                    return Fail("The target point is not on the visible target window.", out error);
+                if (!SetCursorPos(point.X, point.Y))
+                    return Fail($"SetCursorPos failed (Win32 {Marshal.GetLastWin32Error()}).", out error);
 
-                events.Add(Mouse(MouseMoveAbsolute, ToAbsolute(point.X - left, width), ToAbsolute(point.Y - top, height)));
-                var (down, up) = input.Button switch
-                {
-                    MouseButtonKind.Right => (0x0008u, 0x0010u),
-                    MouseButtonKind.Middle => (0x0020u, 0x0040u),
-                    _ => (0x0002u, 0x0004u)
-                };
-                if (input.Kind is InputEventKind.MouseDown or InputEventKind.Click or InputEventKind.DoubleClick)
-                    events.Add(Mouse(down));
-                if (input.Kind is InputEventKind.MouseUp or InputEventKind.Click or InputEventKind.DoubleClick)
-                    events.Add(Mouse(up));
-                if (input.Kind == InputEventKind.DoubleClick)
-                {
-                    events.Add(Mouse(down));
-                    events.Add(Mouse(up));
-                }
-                if (input.Kind == InputEventKind.MouseWheel)
-                    events.Add(Mouse(0x0800, data: unchecked((uint)input.WheelDelta)));
+                AddMouseInputs(events, input, ToAbsolute(point.X - left, width), ToAbsolute(point.Y - top, height));
                 break;
         }
         var batch = events.ToArray();
@@ -144,11 +132,39 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
     private static int ResolveCoordinate(int? pixel, double? norm, int length) => pixel is { } p
         ? Math.Clamp(p, 0, length - 1)
         : (int)Math.Round(Math.Clamp(norm ?? 0.5, 0, 1) * (length - 1));
-    private static int ToAbsolute(int offset, int size) => (int)Math.Min(65535, (offset * 65536L + size - 1) / size);
+    internal static bool IsOwnedTargetHit(nint targetHwnd, nint rootHwnd, nint rootOwnerHwnd, bool samePid) =>
+        samePid && (rootHwnd == targetHwnd || rootOwnerHwnd == targetHwnd);
 
-    private static NativeInput Mouse(uint flags, int x = 0, int y = 0, uint data = 0) => new()
+    internal static int ToAbsolute(int offset, int size) =>
+        size <= 1 ? 0 : (int)Math.Clamp(Math.Round(offset * 65535.0 / (size - 1)), 0, 65535);
+
+    internal static void AddMouseInputs(List<NativeInput> events, WindowInputEvent input, int absX, int absY)
     {
-        Data = new InputUnion { Mouse = new MouseInput { X = x, Y = y, Data = data, Flags = flags } }
+        var (down, up) = input.Button switch
+        {
+            MouseButtonKind.Right => (0x0008u, 0x0010u),
+            MouseButtonKind.Middle => (0x0020u, 0x0040u),
+            _ => (0x0002u, 0x0004u)
+        };
+        if (input.Kind == InputEventKind.MouseMove)
+            events.Add(Mouse(0, absX, absY));
+        if (input.Kind is InputEventKind.MouseDown or InputEventKind.Click or InputEventKind.DoubleClick)
+            events.Add(Mouse(down, absX, absY));
+        if (input.Kind is InputEventKind.MouseUp or InputEventKind.Click or InputEventKind.DoubleClick)
+            events.Add(Mouse(up, absX, absY));
+        if (input.Kind == InputEventKind.DoubleClick)
+        {
+            events.Add(Mouse(down, absX, absY));
+            events.Add(Mouse(up, absX, absY));
+        }
+        if (input.Kind == InputEventKind.MouseWheel)
+            events.Add(Mouse(0x0800, absX, absY, unchecked((uint)input.WheelDelta)));
+    }
+
+    // RDP needs the absolute position on each action packet, not just on a preceding move.
+    private static NativeInput Mouse(uint flags, int x, int y, uint data = 0) => new()
+    {
+        Data = new InputUnion { Mouse = new MouseInput { X = x, Y = y, Data = data, Flags = MouseMoveAbsolute | flags } }
     };
     private static NativeInput Key(ushort vk, ushort scan, uint flags) => new()
     {
@@ -185,6 +201,7 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint hwnd);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] private static extern nint WindowFromPoint(Point point);
     [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
     [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, NativeInput[] inputs, int size);

@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Runtime.InteropServices;
+using MiroWorld.Core;
 using MiroWorld.Windows;
 
 namespace MiroWorld.Tests;
@@ -30,6 +31,43 @@ public sealed class SessionDisplayTests
     public void DpiChangesOnlyTheScaleFactor(int dpi, int scaleFactor)
     {
         Assert.Equal((1920, 1080, scaleFactor), RdpChildSessionHost.CalculateSessionDisplay(new Size(1920, 1080), dpi));
+    }
+
+    [Theory]
+    [InlineData(0, 0, 0)]
+    [InlineData(0, 1, 0)]
+    [InlineData(0, 1921, 0)]
+    [InlineData(960, 1921, 32768)]
+    [InlineData(1919, 1920, 65535)]
+    [InlineData(-1, 1920, 0)]
+    [InlineData(1920, 1920, 65535)]
+    public void AbsoluteMouseCoordinateMapsTheFullAxis(int offset, int size, int expected)
+    {
+        Assert.Equal(expected, ChildWindowInputInjector.ToAbsolute(offset, size));
+    }
+
+    [Theory]
+    [InlineData(InputEventKind.MouseDown, 0xC003u)]
+    [InlineData(InputEventKind.MouseUp, 0xC005u)]
+    public void MouseButtonPacketCarriesAbsoluteMovementAndCoordinates(InputEventKind kind, uint flags)
+    {
+        List<ChildWindowInputInjector.NativeInput> events = [];
+        ChildWindowInputInjector.AddMouseInputs(events, new(kind, OwnerRole.Agent, X: 100, Y: 200), 12345, 54321);
+
+        var packet = Assert.Single(events);
+        Assert.Equal(0u, packet.Type);
+        Assert.Equal((flags, 12345, 54321), (packet.Data.Mouse.Flags, packet.Data.Mouse.X, packet.Data.Mouse.Y));
+    }
+
+    [Theory]
+    [InlineData(10, 10, true, true)]   // Target root.
+    [InlineData(20, 10, true, true)]   // Popup owned by target.
+    [InlineData(20, 20, true, false)]  // Independent window in the same process.
+    [InlineData(10, 10, false, false)] // Matching root does not bypass the PID check.
+    [InlineData(20, 10, false, false)]
+    public void HitMustBelongToTheLeasedWindow(int rootHwnd, int rootOwnerHwnd, bool samePid, bool expected)
+    {
+        Assert.Equal(expected, ChildWindowInputInjector.IsOwnedTargetHit(10, rootHwnd, rootOwnerHwnd, samePid));
     }
 
     [Fact]
