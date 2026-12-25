@@ -115,6 +115,7 @@ public sealed class RdpChildSessionHost : AxHost
         client.DesktopHeight = Math.Clamp(ClientSize.Height, 480, 1080);
         client.ColorDepth = 32;
         dynamic advanced = client.AdvancedSettings8;
+        advanced.EnableCredSspSupport = true;
         advanced.SmartSizing = true;
         advanced.EnableAutoReconnect = false; // Reconnection is an explicit ownership transition.
         advanced.RedirectClipboard = false;
@@ -131,10 +132,12 @@ public sealed class RdpChildSessionHost : AxHost
 
         object enabled = true;
         extended!.PutProperty("ConnectToChildSession", ref enabled); // Mandatory; never fall back to ordinary RDP.
+        var fbEnabled = false;
         try
         {
             enabled = true;
             extended.PutProperty("EnableFrameBufferRedirection", ref enabled);
+            fbEnabled = true;
             FrameBufferRedirectionSupported = true;
         }
         catch (Exception ex) when (ex is COMException or ArgumentException or NotSupportedException)
@@ -143,16 +146,69 @@ public sealed class RdpChildSessionHost : AxHost
             Diagnostic?.Invoke($"Frame-buffer redirection unavailable (0x{ex.HResult:X8}); continuing with embedded RDP.");
         }
 
+        var startupApplied = false;
         if (initialProgram is not null)
         {
             TrySetStartupProperty("WorkDir", () => secured.WorkDir = startupDirectory ?? string.Empty,
                 "trying StartProgram without a custom working directory");
-            TrySetStartupProperty("StartProgram", () => secured.StartProgram = initialProgram,
-                "use the logon fallback or manual child startup");
+            TrySetStartupProperty("StartProgram", () =>
+            {
+                secured.StartProgram = initialProgram;
+                startupApplied = true;
+            }, "use the logon fallback or manual child startup");
         }
         connectRequested = true;
-        try { client.Connect(); }
-        catch { connectRequested = false; throw; }
+        try
+        {
+            ConnectWithFallback(client, secured, fbEnabled, startupApplied);
+        }
+        catch
+        {
+            connectRequested = false;
+            throw;
+        }
+    }
+
+    private void ConnectWithFallback(dynamic client, dynamic secured, bool fbEnabled, bool startupApplied)
+    {
+        try
+        {
+            client.Connect();
+            return;
+        }
+        catch (Exception ex) when ((fbEnabled || startupApplied) && ex is COMException or ArgumentException or NotSupportedException)
+        {
+            Diagnostic?.Invoke($"RDP Connect rejected optional settings (0x{ex.HResult:X8}); retrying with safe child-session defaults.");
+        }
+
+        if (fbEnabled)
+        {
+            try
+            {
+                object disabled = false;
+                extended!.PutProperty("EnableFrameBufferRedirection", ref disabled);
+            }
+            catch (Exception ex) when (ex is COMException or ArgumentException or NotSupportedException) { }
+            FrameBufferRedirectionSupported = false;
+            try
+            {
+                client.Connect();
+                Diagnostic?.Invoke("Connected after disabling EnableFrameBufferRedirection.");
+                return;
+            }
+            catch (Exception ex) when (startupApplied && ex is COMException or ArgumentException or NotSupportedException)
+            {
+                Diagnostic?.Invoke($"RDP Connect still rejected StartProgram (0x{ex.HResult:X8}); clearing StartProgram and retrying.");
+            }
+        }
+
+        if (startupApplied)
+        {
+            TrySetStartupProperty("WorkDir", () => secured.WorkDir = string.Empty, "continuing without WorkDir");
+            TrySetStartupProperty("StartProgram", () => secured.StartProgram = string.Empty, "continuing without StartProgram");
+            client.Connect();
+            Diagnostic?.Invoke("Connected after clearing StartProgram; rely on RunOnce or manual agent launch.");
+        }
     }
 
     private void TrySetStartupProperty(string property, Action set, string fallback)
