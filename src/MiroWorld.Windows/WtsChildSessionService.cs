@@ -73,8 +73,9 @@ public sealed class WtsChildSessionService
         if (!WTSLogoffSession(IntPtr.Zero, sessionId, wait: true))
         {
             const int ErrorNotFound = 1168;
+            const int ErrorCtxWinstationNotFound = 7022;
             var error = Marshal.GetLastWin32Error();
-            if (error == ErrorNotFound)
+            if (error is ErrorNotFound or ErrorCtxWinstationNotFound)
                 return false;
             throw new Win32Exception(error);
         }
