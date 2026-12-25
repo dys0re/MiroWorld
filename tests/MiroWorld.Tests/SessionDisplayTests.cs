@@ -59,6 +59,17 @@ public sealed class SessionDisplayTests
         Assert.Equal((flags, 12345, 54321), (packet.Data.Mouse.Flags, packet.Data.Mouse.X, packet.Data.Mouse.Y));
     }
 
+    [Theory]
+    [InlineData(10, 10, true, true)]   // Target root.
+    [InlineData(20, 10, true, true)]   // Popup owned by target.
+    [InlineData(20, 20, true, false)]  // Independent window in the same process.
+    [InlineData(10, 10, false, false)] // Matching root does not bypass the PID check.
+    [InlineData(20, 10, false, false)]
+    public void HitMustBelongToTheLeasedWindow(int rootHwnd, int rootOwnerHwnd, bool samePid, bool expected)
+    {
+        Assert.Equal(expected, ChildWindowInputInjector.IsOwnedTargetHit(10, rootHwnd, rootOwnerHwnd, samePid));
+    }
+
     [Fact]
     public void NativeInputMatchesX64Win32Layout() => Assert.Equal(40, Marshal.SizeOf<ChildWindowInputInjector.NativeInput>());
 }

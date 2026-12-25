@@ -53,7 +53,8 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
                     point.Y < top || (long)point.Y >= (long)top + height)
                     return Fail("The target point is not on the visible target window.", out error);
                 var hit = WindowFromPoint(point);
-                if (hit == 0 || (GetAncestor(hit, 2) != hwnd && !WindowEnumerator.IsSameProcess(hit, window.Pid)))
+                if (hit == 0 || !IsOwnedTargetHit(hwnd, GetAncestor(hit, 2), GetAncestor(hit, 3),
+                        WindowEnumerator.IsSameProcess(hit, window.Pid))) // GA_ROOT, GA_ROOTOWNER
                     return Fail("The target point is not on the visible target window.", out error);
                 if (!SetCursorPos(point.X, point.Y))
                     return Fail($"SetCursorPos failed (Win32 {Marshal.GetLastWin32Error()}).", out error);
@@ -131,6 +132,9 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
     private static int ResolveCoordinate(int? pixel, double? norm, int length) => pixel is { } p
         ? Math.Clamp(p, 0, length - 1)
         : (int)Math.Round(Math.Clamp(norm ?? 0.5, 0, 1) * (length - 1));
+    internal static bool IsOwnedTargetHit(nint targetHwnd, nint rootHwnd, nint rootOwnerHwnd, bool samePid) =>
+        samePid && (rootHwnd == targetHwnd || rootOwnerHwnd == targetHwnd);
+
     internal static int ToAbsolute(int offset, int size) =>
         size <= 1 ? 0 : (int)Math.Clamp(Math.Round(offset * 65535.0 / (size - 1)), 0, 65535);
 
