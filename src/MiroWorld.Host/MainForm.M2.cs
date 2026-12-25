@@ -250,4 +250,25 @@ internal sealed partial class MainForm
         Activate();
         UpdateUi();
     }
+
+    private async Task ResetChildSessionAsync()
+    {
+        RefreshWts();
+        if (childSession is not { } targetSession || targetSession <= 0 || targetSession == parentSession)
+        {
+            Log("No active child session to reset.");
+            return;
+        }
+        Log($"Logging off child session {targetSession} so next Connect triggers a clean logon and auto-starts SessionAgent...");
+        if (workspace.IsConnected || workspace.State == WorkspaceState.Connecting)
+        {
+            try { view?.Disconnect(); }
+            catch (Exception ex) when (IsOperational(ex)) { }
+            ResetConnection();
+            workspace.Disconnect();
+        }
+        await Task.Run(() => wts.LogoffChildSession(targetSession));
+        RefreshWts();
+        Log($"Child session {targetSession} logged off. Click Connect to start a fresh session with auto-launched Agent.");
+    }
 }

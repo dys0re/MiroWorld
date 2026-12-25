@@ -66,6 +66,25 @@ public sealed class WtsChildSessionService
             throw new Win32Exception();
     }
 
+    public bool LogoffChildSession(int sessionId)
+    {
+        if (sessionId <= 0 || sessionId == CurrentSessionId)
+            throw new ArgumentOutOfRangeException(nameof(sessionId), "Refusing to log off current or system session.");
+        if (!WTSLogoffSession(IntPtr.Zero, sessionId, wait: true))
+        {
+            const int ErrorNotFound = 1168;
+            var error = Marshal.GetLastWin32Error();
+            if (error == ErrorNotFound)
+                return false;
+            throw new Win32Exception(error);
+        }
+        return true;
+    }
+
+    [DllImport("wtsapi32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool WTSLogoffSession(IntPtr server, int sessionId, [MarshalAs(UnmanagedType.Bool)] bool wait);
+
     [DllImport("wtsapi32.dll", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool WTSIsChildSessionsEnabled([MarshalAs(UnmanagedType.Bool)] out bool enabled);

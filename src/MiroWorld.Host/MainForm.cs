@@ -12,7 +12,7 @@ internal sealed partial class MainForm : Form
 {
     private const string RunOnceKey = @"Software\Microsoft\Windows\CurrentVersion\RunOnce";
     private readonly WtsChildSessionService wts = new();
-    private readonly WorkspaceStateMachine workspace = new();
+    private readonly WorkspaceStateMachine workspace = new($"MiroWorld-Agent-S{WtsChildSessionService.CurrentSessionId}");
     private readonly CancellationTokenSource lifetime = new();
     private readonly System.Windows.Forms.Timer connectionTimeout = new() { Interval = 45000 };
     private readonly int parentSession = WtsChildSessionService.CurrentSessionId;
@@ -26,6 +26,7 @@ internal sealed partial class MainForm : Form
     private readonly Button enable = new() { Text = "Enable Child Session (UAC)", AutoSize = true };
     private readonly Button connect = new() { Text = "Connect", AutoSize = true };
     private readonly Button reconnect = new() { Text = "Disconnect / Reconnect", AutoSize = true };
+    private readonly Button resetChild = new() { Text = "Reset Child Session", AutoSize = true };
     private readonly Button mode = new() { AutoSize = true };
     private readonly Button handshake = new() { Text = "Start Agent / Handshake", AutoSize = true };
     private readonly Button heartbeat = new() { Text = "Heartbeat", AutoSize = true };
@@ -47,7 +48,7 @@ internal sealed partial class MainForm : Form
         Size = new Size(1120, 780);
         MinimumSize = new Size(680, 480);
         var toolbar = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(4) };
-        toolbar.Controls.AddRange([childStatus, enable, connect, reconnect, mode, handshake, heartbeat, notepad, shutdown, copyCommand, taskViewButton]);
+        toolbar.Controls.AddRange([childStatus, enable, connect, reconnect, resetChild, mode, handshake, heartbeat, notepad, shutdown, copyCommand, taskViewButton]);
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -80,6 +81,7 @@ internal sealed partial class MainForm : Form
             else
                 ConnectSession(reconnecting: true);
         };
+        resetChild.Click += async (_, _) => await RunUiAsync(ResetChildSessionAsync);
         mode.Click += async (_, _) => await RunUiAsync(() => SetInteractiveModeAsync(workspace.State == WorkspaceState.ConnectedReadOnly));
         handshake.Click += async (_, _) => await RunUiAsync(HandshakeAsync);
         heartbeat.Click += async (_, _) => await RunUiAsync(() => CallAgentAsync(RpcAction.Heartbeat));
@@ -169,6 +171,7 @@ internal sealed partial class MainForm : Form
                         workspace.ConfirmConnected();
                         Log($"Reattached to existing child session {childSession} (read-only). Successful reconnects: {workspace.ReconnectCount}.");
                         UpdateUi();
+                        _ = RunUiAsync(HandshakeAsync);
                     }
                 };
                 candidate.LoginCompleted += () =>
@@ -181,6 +184,7 @@ internal sealed partial class MainForm : Form
                         workspace.ConfirmConnected();
                         RefreshWts();
                         Log($"Child login complete (read-only). Successful reconnects: {workspace.ReconnectCount}.");
+                        _ = RunUiAsync(HandshakeAsync);
                     }
                     else
                     {
@@ -395,6 +399,7 @@ internal sealed partial class MainForm : Form
         connect.Enabled = enabled == true && (workspace.State is WorkspaceState.Disconnected or WorkspaceState.Faulted) && !busy;
         reconnect.Enabled = enabled == true && !disconnecting && (workspace.State == WorkspaceState.Connecting || connected ||
             ((workspace.State is WorkspaceState.Disconnected or WorkspaceState.Faulted) && !busy));
+        resetChild.Enabled = enabled == true && childSession is > 0 && childSession != parentSession && !busy && !disconnecting;
         mode.Enabled = connected;
         mode.Text = workspace.State == WorkspaceState.ConnectedInteractive ? "Mode: Take Over / Release" : "Mode: Read-Only / Take Over";
         handshake.Enabled = connected && !busy;
