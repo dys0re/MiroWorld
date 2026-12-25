@@ -14,6 +14,7 @@ internal sealed class ProjectedWindowForm : Form
     private readonly IFrameTransport channel;
     private readonly System.Windows.Forms.Timer refresh = new() { Interval = 67 };
     private readonly TaskbarUnityBridge taskbar = new();
+    private readonly ToolTip readOnlyTip = new() { IsBalloon = true, ShowAlways = true };
     private readonly HashSet<MouseButtons> heldButtons = [];
     private readonly HashSet<Keys> forwardedKeys = [];
     private Bitmap? bitmap;
@@ -59,6 +60,8 @@ internal sealed class ProjectedWindowForm : Form
                 (lastReadOnlyClick is not { } last || Stopwatch.GetElapsedTime(last) >= TimeSpan.FromSeconds(3)))
             {
                 lastReadOnlyClick = Stopwatch.GetTimestamp();
+                readOnlyTip.Show("Agent 托管中（只读）— 按 Ctrl+Alt+T 或在任务栏缩略图点击接管",
+                    this, new Point(e.X + 12, e.Y + 16), 2200);
                 ReadOnlyClicked?.Invoke();
             }
             if (e.Button == MouseButtons.Left && (ModifierKeys & Keys.Alt) != 0)
@@ -350,6 +353,7 @@ internal sealed class ProjectedWindowForm : Form
         {
             disposed = true;
             refresh.Dispose();
+            readOnlyTip.Dispose();
             taskbar.Dispose();
             try { base.Dispose(true); }
             finally
