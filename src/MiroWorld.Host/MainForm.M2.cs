@@ -96,7 +96,7 @@ internal sealed partial class MainForm
         form.RefreshWindows += async () => await RefreshTaskViewAsync(form);
         form.Project += async window => await RunProjectionActionAsync(() => OpenProjectionAsync(window));
         form.ToggleOwner += async window => await RunProjectionActionAsync(() => ToggleOwnerAsync(window.Hwnd, window.Owner));
-        form.Observe += () => ObserveHost(form);
+        form.Observe += async () => await RunUiAsync(() => ObserveHostAsync(form));
         form.Show(this);
         _ = RefreshTaskViewAsync(form);
     }
@@ -198,16 +198,53 @@ internal sealed partial class MainForm
         taskView?.UpdateOwner(assigned);
     }
 
-    private void ObserveHost(AgentTaskViewForm form)
+    private async Task SyncInputOwnerAsync(OwnerRole owner)
+    {
+        if (agentConnection is not { } rpc)
+            return;
+        var response = await SendAgentAsync(rpc, RpcRequest.Create(RpcAction.SetInputOwner, owner: owner));
+        var result = response.ReadResult<SetInputOwnerResult>();
+        if (result.InputHolder != owner)
+            throw new InvalidOperationException($"Input lease transition to {owner} was not granted (holder: {result.InputHolder}).");
+    }
+
+    private async Task SetInteractiveModeAsync(bool interactive)
+    {
+        if (!workspace.IsConnected || view is null)
+            return;
+        if (interactive)
+        {
+            if (agentConnection is not null)
+                await SyncInputOwnerAsync(OwnerRole.Human);
+            view.SetInteractive(true);
+            workspace.SetInteractive(true);
+            view.Focus();
+            UpdateUi();
+            return;
+        }
+        if (!view.SetInteractive(false))
+        {
+            Log("Failed to switch to Read-Only mode: native RDP focus did not leave the ActiveX subtree.");
+            UpdateUi();
+            return;
+        }
+        workspace.SetInteractive(false);
+        UpdateUi();
+        if (agentConnection is not null)
+        {
+            try { await SyncInputOwnerAsync(OwnerRole.Agent); }
+            catch (Exception ex) when (IsOperational(ex) || ex is OperationCanceledException)
+            {
+                Log($"Failed to release agent input lease: {ex.Message}");
+            }
+        }
+    }
+
+    private async Task ObserveHostAsync(AgentTaskViewForm form)
     {
         form.Close();
         if (workspace.State == WorkspaceState.ConnectedInteractive && view is not null)
-        {
-            if (view.SetInteractive(false))
-                workspace.SetInteractive(false);
-            else
-                Log("Could not switch RDP to read-only mode.");
-        }
+            await SetInteractiveModeAsync(false);
         if (WindowState == FormWindowState.Minimized)
             WindowState = FormWindowState.Normal;
         Activate();

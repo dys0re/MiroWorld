@@ -1,4 +1,4 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -80,20 +80,7 @@ internal sealed partial class MainForm : Form
             else
                 ConnectSession(reconnecting: true);
         };
-        mode.Click += (_, _) =>
-        {
-            var interactive = workspace.State == WorkspaceState.ConnectedReadOnly;
-            if (!view!.SetInteractive(interactive))
-            {
-                Log("Failed to switch to Read-Only mode: native RDP focus did not leave the ActiveX subtree.");
-                UpdateUi();
-                return;
-            }
-            workspace.SetInteractive(interactive);
-            if (interactive)
-                view.Focus();
-            UpdateUi();
-        };
+        mode.Click += async (_, _) => await RunUiAsync(() => SetInteractiveModeAsync(workspace.State == WorkspaceState.ConnectedReadOnly));
         handshake.Click += async (_, _) => await RunUiAsync(HandshakeAsync);
         heartbeat.Click += async (_, _) => await RunUiAsync(() => CallAgentAsync(RpcAction.Heartbeat));
         notepad.Click += async (_, _) => await RunUiAsync(() => CallAgentAsync(RpcAction.LaunchApp, "notepad"));
@@ -311,6 +298,8 @@ internal sealed partial class MainForm : Form
             keepAlive.Start();
             ClearAgentRunOnce();
             Log($"Handshake: PID {identity.Pid}, session {identity.SessionId}, User SID matches, version {identity.Version}.");
+            if (workspace.State == WorkspaceState.ConnectedInteractive)
+                await SyncInputOwnerAsync(OwnerRole.Human);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {

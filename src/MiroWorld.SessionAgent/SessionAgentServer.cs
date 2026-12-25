@@ -31,18 +31,36 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         RpcAction.Handshake => RpcResponse.Ok(request.Id, identity),
         RpcAction.Heartbeat => RpcResponse.Ok(request.Id, new HeartbeatResult(DateTimeOffset.UtcNow, identity.SessionId)),
         RpcAction.LaunchApp => Launch(request),
-        RpcAction.ListWindows => RpcResponse.Ok(request.Id, new ListWindowsResult(enumerate().Select(window =>
-            window with { Owner = ownership.GetApplicationLease(window.Hwnd)?.Owner ?? OwnerRole.Agent }).ToArray())),
+        RpcAction.ListWindows => RpcResponse.Ok(request.Id, new ListWindowsResult(EnumerateAndReconcile().Select(window =>
+            window with { Owner = ownership.GetApplicationLease(window.Hwnd, window.Pid)?.Owner ?? OwnerRole.Agent }).ToArray())),
         RpcAction.StartProjection => StartProjection(request),
         RpcAction.StopProjection => request.Hwnd is > 0 and var hwnd
             ? RpcResponse.Ok(request.Id, new StopProjectionResult(hwnd, StopProjection(hwnd)))
             : RpcResponse.Reject(request.Id, "A positive HWND is required."),
         RpcAction.SetWindowOwner => SetWindowOwner(request),
+        RpcAction.SetInputOwner => SetInputOwner(request),
         RpcAction.Shutdown => Shutdown(request),
         _ => RpcResponse.Reject(request.Id, "Unknown RPC action.")
     };
 
-    private WindowInfo? FindWindow(long? hwnd) => hwnd is > 0 ? enumerate().FirstOrDefault(window => window.Hwnd == hwnd) : null;
+    private IReadOnlyList<WindowInfo> EnumerateAndReconcile()
+    {
+        var windows = enumerate();
+        var live = new Dictionary<long, int>(windows.Count);
+        foreach (var window in windows)
+            live[window.Hwnd] = window.Pid;
+        ownership.ReconcileLiveWindows(live);
+        foreach (var (hwnd, projection) in projections)
+        {
+            if (!live.TryGetValue(hwnd, out var pid) || pid != projection.Window.Pid)
+                StopProjection(hwnd);
+        }
+        return windows;
+    }
+
+    private WindowInfo? FindWindow(long? hwnd) => hwnd is > 0
+        ? EnumerateAndReconcile().FirstOrDefault(window => window.Hwnd == hwnd)
+        : null;
 
     private RpcResponse StartProjection(RpcRequest request)
     {
@@ -84,7 +102,14 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
     {
         if (request.Owner is not { } owner || !Enum.IsDefined(owner) || FindWindow(request.Hwnd) is not { } window)
             return RpcResponse.Reject(request.Id, "A visible HWND and valid owner are required.");
-        return RpcResponse.Ok(request.Id, ownership.SetWindowOwner(window.Hwnd, owner));
+        return RpcResponse.Ok(request.Id, ownership.SetWindowOwner(window.Hwnd, window.Pid, owner));
+    }
+
+    private RpcResponse SetInputOwner(RpcRequest request)
+    {
+        if (request.Owner is not { } owner || !Enum.IsDefined(owner))
+            return RpcResponse.Reject(request.Id, "A valid input owner is required.");
+        return RpcResponse.Ok(request.Id, ownership.SetInputOwner(owner));
     }
 
     private RpcResponse Shutdown(RpcRequest request)

@@ -4,7 +4,7 @@ using System.Text.Json.Serialization;
 
 namespace MiroWorld.Core;
 
-public enum RpcAction { Handshake, Heartbeat, LaunchApp, Shutdown, ListWindows, StartProjection, StopProjection, SetWindowOwner }
+public enum RpcAction { Handshake, Heartbeat, LaunchApp, Shutdown, ListWindows, StartProjection, StopProjection, SetWindowOwner, SetInputOwner }
 
 public sealed record RpcRequest([property: JsonRequired] Guid Id,
     [property: JsonRequired] RpcAction Action, string? AppKey = null, long? Hwnd = null, OwnerRole? Owner = null)
@@ -39,6 +39,7 @@ public sealed record StartProjectionResult([property: JsonRequired] long Hwnd,
 public sealed record StopProjectionResult([property: JsonRequired] long Hwnd, [property: JsonRequired] bool Stopped);
 public sealed record SetWindowOwnerResult([property: JsonRequired] long Hwnd, [property: JsonRequired] OwnerRole Owner,
     [property: JsonRequired] OwnerRole InputHolder);
+public sealed record SetInputOwnerResult([property: JsonRequired] OwnerRole InputHolder);
 
 // Each frame is a 32-bit little-endian byte length followed by UTF-8 JSON.
 public static class RpcMessages
