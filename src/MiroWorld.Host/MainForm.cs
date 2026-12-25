@@ -478,6 +478,26 @@ internal sealed partial class MainForm : Form
         log.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}{Environment.NewLine}");
     }
 
+    internal static bool TryLogoffChildSessionOnExit(int parentSessionId, Func<int?> getChildSessionId,
+        Func<int, bool> logoffSession, TimeSpan timeout)
+    {
+        if (timeout < TimeSpan.Zero)
+            return false;
+
+        try
+        {
+            if (getChildSessionId() is not { } targetSession || targetSession <= 0 || targetSession == parentSessionId)
+                return false;
+
+            return Task.Run(() => logoffSession(targetSession)).WaitAsync(timeout).GetAwaiter().GetResult();
+        }
+        catch (Exception ex) when (ex is ExternalException or InvalidOperationException or ArgumentOutOfRangeException
+            or AggregateException or TimeoutException or OverflowException)
+        {
+            return false;
+        }
+    }
+
     protected override void Dispose(bool disposing)
     {
         if (disposing && !lifetime.IsCancellationRequested)
@@ -486,9 +506,12 @@ internal sealed partial class MainForm : Form
             try { view?.Disconnect(); }
             catch (Exception ex) when (IsOperational(ex)) { }
             ResetConnection();
+            ClearAgentRunOnce();
             hotkey?.Dispose();
             StopUnityServices();
             keepAlive.Dispose();
+            TryLogoffChildSessionOnExit(parentSession, () => wts.GetChildSessionId(), wts.LogoffChildSession,
+                TimeSpan.FromSeconds(5));
             connectionTimeout.Dispose();
             lifetime.Dispose();
         }
