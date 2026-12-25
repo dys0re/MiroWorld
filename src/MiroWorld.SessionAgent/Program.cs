@@ -11,6 +11,7 @@ internal static class Program
 {
     private static async Task<int> Main(string[] args)
     {
+        EnableDpiAwareness();
         if (!TryParse(args, out var pipeName, out var parentSession, out var excludedSession))
             return 2;
         var currentSession = WtsChildSessionService.CurrentSessionId;
@@ -21,8 +22,6 @@ internal static class Program
 
         try
         {
-            // Keep window bounds, hit tests and virtual-screen coordinates in the same DPI space.
-            _ = SetProcessDpiAwarenessContext(-4); // PER_MONITOR_AWARE_V2
             await new SessionAgentServer(pipeName, parentSession, new NamedPipeSessionValidator()).RunAsync();
             return 0;
         }
@@ -33,7 +32,25 @@ internal static class Program
         }
     }
 
+    private static void EnableDpiAwareness()
+    {
+        // Keep window bounds, hit tests and virtual-screen coordinates in the same DPI space.
+        try
+        {
+            if (SetProcessDpiAwarenessContext((nint)(-4))) // PER_MONITOR_AWARE_V2
+                return;
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException) { }
+
+        try
+        {
+            _ = SetProcessDPIAware();
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException) { }
+    }
+
     [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(nint context);
+    [DllImport("user32.dll")] private static extern bool SetProcessDPIAware();
 
     private static bool TryParse(string[] args, out string pipe, out int parent, out int? excludedSession)
     {
