@@ -1,4 +1,4 @@
-using System.ComponentModel;
+﻿using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using MiroWorld.Core;
@@ -61,40 +61,3 @@ internal static class Program
     }
 }
 
-public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISessionValidator sessionValidator)
-{
-    private readonly HandshakeResult identity = new(Environment.ProcessId, WtsChildSessionService.CurrentSessionId,
-        WtsChildSessionService.CurrentUser.Value, typeof(SessionAgentServer).Assembly.GetName().Version!.ToString());
-
-    public Task RunAsync(CancellationToken cancellationToken = default) =>
-        new NamedPipeRpcServer(pipeName, parentSessionId, sessionValidator).RunAsync(Dispatch, cancellationToken);
-
-    private RpcResponse Dispatch(RpcRequest request) => request.Action switch
-    {
-        RpcAction.Handshake => RpcResponse.Ok(request.Id, identity),
-        RpcAction.Heartbeat => RpcResponse.Ok(request.Id, new HeartbeatResult(DateTimeOffset.UtcNow, identity.SessionId)),
-        RpcAction.LaunchApp => Launch(request),
-        RpcAction.Shutdown => RpcResponse.Ok(request.Id, new ShutdownResult(true)),
-        _ => RpcResponse.Reject(request.Id, "Unknown RPC action.")
-    };
-
-    private static RpcResponse Launch(RpcRequest request)
-    {
-        if (!AppAllowlist.TryResolve(request.AppKey, out var executable))
-            return RpcResponse.Reject(request.Id, "Application is not allowlisted.");
-        try
-        {
-            using var process = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, executable))
-            {
-                UseShellExecute = false,
-                WorkingDirectory = Environment.SystemDirectory
-            });
-            return process is null ? RpcResponse.Reject(request.Id, "Application did not start.")
-                : RpcResponse.Ok(request.Id, new LaunchAppResult(process.Id));
-        }
-        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
-        {
-            return RpcResponse.Reject(request.Id, $"Application did not start: {ex.Message}");
-        }
-    }
-}

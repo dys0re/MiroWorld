@@ -8,7 +8,7 @@ using MiroWorld.Windows;
 
 namespace MiroWorld.Host;
 
-internal sealed class MainForm : Form
+internal sealed partial class MainForm : Form
 {
     private const string RunOnceKey = @"Software\Microsoft\Windows\CurrentVersion\RunOnce";
     private readonly WtsChildSessionService wts = new();
@@ -43,11 +43,11 @@ internal sealed class MainForm : Form
 
     public MainForm()
     {
-        Text = "MiroWorld - M1 Child Session";
+        Text = "MiroWorld - M2 Window Projection";
         Size = new Size(1120, 780);
         MinimumSize = new Size(680, 480);
         var toolbar = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(4) };
-        toolbar.Controls.AddRange([childStatus, enable, connect, reconnect, mode, handshake, heartbeat, notepad, shutdown, copyCommand]);
+        toolbar.Controls.AddRange([childStatus, enable, connect, reconnect, mode, handshake, heartbeat, notepad, shutdown, copyCommand, taskViewButton]);
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -60,7 +60,13 @@ internal sealed class MainForm : Form
         layout.Controls.Add(log, 0, 3);
         Controls.Add(layout);
 
-        Shown += (_, _) => RefreshWts();
+        Shown += (_, _) =>
+        {
+            RefreshWts();
+            hotkey = new GlobalHotkeyManager(ToggleTaskView, Log);
+        };
+        taskViewButton.Click += (_, _) => ToggleTaskView();
+        keepAlive.Tick += async (_, _) => await KeepAgentAliveAsync();
         enable.Click += async (_, _) => await RunUiAsync(async () =>
         {
             try { await wts.EnableChildSessionsWithUac(); }
@@ -74,20 +80,7 @@ internal sealed class MainForm : Form
             else
                 ConnectSession(reconnecting: true);
         };
-        mode.Click += (_, _) =>
-        {
-            var interactive = workspace.State == WorkspaceState.ConnectedReadOnly;
-            if (!view!.SetInteractive(interactive))
-            {
-                Log("Failed to switch to Read-Only mode: native RDP focus did not leave the ActiveX subtree.");
-                UpdateUi();
-                return;
-            }
-            workspace.SetInteractive(interactive);
-            if (interactive)
-                view.Focus();
-            UpdateUi();
-        };
+        mode.Click += async (_, _) => await RunUiAsync(() => SetInteractiveModeAsync(workspace.State == WorkspaceState.ConnectedReadOnly));
         handshake.Click += async (_, _) => await RunUiAsync(HandshakeAsync);
         heartbeat.Click += async (_, _) => await RunUiAsync(() => CallAgentAsync(RpcAction.Heartbeat));
         notepad.Click += async (_, _) => await RunUiAsync(() => CallAgentAsync(RpcAction.LaunchApp, "notepad"));
@@ -239,7 +232,7 @@ internal sealed class MainForm : Form
         disconnecting = true;
         ClearAgentRunOnce();
         connection?.Cancel();
-        agent = null;
+        ResetAgentConnection();
         UpdateUi();
         try
         {
@@ -260,7 +253,7 @@ internal sealed class MainForm : Form
         connection?.Cancel();
         connection?.Dispose();
         connection = null;
-        agent = null;
+        ResetAgentConnection();
         disconnecting = false;
     }
 
@@ -279,23 +272,34 @@ internal sealed class MainForm : Form
 
     private async Task HandshakeAsync()
     {
-        agent = null;
+        if (agentConnection is not null)
+        {
+            Log("Agent connection is already verified.");
+            return;
+        }
         RefreshWts();
         var expected = RequireChildSession();
         var token = connection!.Token;
         var client = new NamedPipeRpcClient(workspace.AgentPipeName, expected);
-        Log("Probing the workspace pipe for a running Agent (including one retained across reconnect); this does not start a process.");
+        Log("Probing the workspace pipe for a running Agent; this does not start a process.");
+        NamedPipeRpcConnection? pending = null;
         try
         {
-            var (response, pid) = await client.SendAsync(RpcRequest.Create(RpcAction.Handshake), TimeSpan.FromSeconds(6), token);
+            pending = await client.ConnectAsync(RpcTimeout, token);
+            var response = await pending.SendAsync(RpcRequest.Create(RpcAction.Handshake), RpcTimeout, token);
             token.ThrowIfCancellationRequested();
             var identity = response.ReadResult<HandshakeResult>();
-            if (identity.SessionId != expected || identity.Pid != pid || identity.UserSid != userSid ||
+            if (identity.SessionId != expected || identity.Pid != pending.ServerPid || identity.UserSid != userSid ||
                 string.IsNullOrWhiteSpace(identity.Version))
                 throw new UnauthorizedAccessException("Agent PID, session or User SID verification failed.");
             agent = identity;
+            agentConnection = pending;
+            pending = null;
+            keepAlive.Start();
             ClearAgentRunOnce();
             Log($"Handshake: PID {identity.Pid}, session {identity.SessionId}, User SID matches, version {identity.Version}.");
+            if (workspace.State == WorkspaceState.ConnectedInteractive)
+                await SyncInputOwnerAsync(OwnerRole.Human);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
@@ -305,45 +309,34 @@ internal sealed class MainForm : Form
             Log("Manual fallback: take over and run this command in the child desktop, then retry Handshake:");
             Log(AgentCommand);
         }
+        finally { pending?.Dispose(); }
     }
 
     private async Task CallAgentAsync(RpcAction action, string? key = null)
     {
-        var verified = agent ?? throw new InvalidOperationException("Handshake first.");
-        var token = connection!.Token;
-        try
+        var rpc = agentConnection ?? throw new InvalidOperationException("Handshake first.");
+        var response = await SendAgentAsync(rpc, RpcRequest.Create(action, key));
+        if (!response.Success)
         {
-            var expected = RequireChildSession();
-            if (expected != verified.SessionId)
-                throw new UnauthorizedAccessException("Child session changed; perform a new handshake.");
-            var client = new NamedPipeRpcClient(workspace.AgentPipeName, expected, verified.Pid);
-            var (response, _) = await client.SendAsync(RpcRequest.Create(action, key), TimeSpan.FromSeconds(6), token);
-            token.ThrowIfCancellationRequested();
-            if (!response.Success)
-            {
-                Log($"{action} rejected: {response.Error}");
-                return;
-            }
-            switch (action)
-            {
-                case RpcAction.Heartbeat:
-                    var beat = response.ReadResult<HeartbeatResult>();
-                    if (beat.SessionId != expected)
-                        throw new InvalidDataException("Heartbeat session mismatch.");
-                    Log($"Heartbeat: {beat.TimestampUtc:O}, session {beat.SessionId}.");
-                    break;
-                case RpcAction.LaunchApp:
-                    Log($"LaunchApp ({key}): PID {response.ReadResult<LaunchAppResult>().Pid}, child session {expected}.");
-                    break;
-                case RpcAction.Shutdown:
-                    if (!response.ReadResult<ShutdownResult>().Accepted)
-                        throw new InvalidDataException("Agent did not accept shutdown.");
-                    agent = null;
-                    Log("Agent shutdown acknowledged.");
-                    break;
-            }
+            Log($"{action} rejected: {response.Error}");
+            return;
         }
-        catch { agent = null; throw; }
+        switch (action)
+        {
+            case RpcAction.Heartbeat:
+                var beat = VerifyHeartbeat(response);
+                Log($"Heartbeat: {beat.TimestampUtc:O}, session {beat.SessionId}.");
+                break;
+            case RpcAction.LaunchApp:
+                Log($"LaunchApp ({key}): PID {response.ReadResult<LaunchAppResult>().Pid}, child session {agent!.SessionId}.");
+                break;
+            case RpcAction.Shutdown:
+                if (!response.ReadResult<ShutdownResult>().Accepted)
+                    throw new InvalidDataException("Agent did not accept shutdown.");
+                ResetAgentConnection();
+                Log("Agent shutdown acknowledged.");
+                break;
+        }
     }
 
     private int RequireChildSession()
@@ -408,6 +401,8 @@ internal sealed class MainForm : Form
         {
             lifetime.Cancel();
             ResetConnection();
+            hotkey?.Dispose();
+            keepAlive.Dispose();
             connectionTimeout.Dispose();
             lifetime.Dispose();
         }

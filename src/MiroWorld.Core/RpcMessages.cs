@@ -1,15 +1,16 @@
-using System.Buffers.Binary;
+﻿using System.Buffers.Binary;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace MiroWorld.Core;
 
-public enum RpcAction { Handshake, Heartbeat, LaunchApp, Shutdown }
+public enum RpcAction { Handshake, Heartbeat, LaunchApp, Shutdown, ListWindows, StartProjection, StopProjection, SetWindowOwner, SetInputOwner }
 
 public sealed record RpcRequest([property: JsonRequired] Guid Id,
-    [property: JsonRequired] RpcAction Action, string? AppKey = null)
+    [property: JsonRequired] RpcAction Action, string? AppKey = null, long? Hwnd = null, OwnerRole? Owner = null)
 {
-    public static RpcRequest Create(RpcAction action, string? appKey = null) => new(Guid.NewGuid(), action, appKey);
+    public static RpcRequest Create(RpcAction action, string? appKey = null, long? hwnd = null, OwnerRole? owner = null) =>
+        new(Guid.NewGuid(), action, appKey, hwnd, owner);
 }
 
 public sealed record RpcResponse([property: JsonRequired] Guid Id,
@@ -29,15 +30,26 @@ public sealed record HeartbeatResult([property: JsonRequired] DateTimeOffset Tim
 public sealed record LaunchAppResult([property: JsonRequired] int Pid);
 public sealed record ShutdownResult([property: JsonRequired] bool Accepted);
 
+public sealed record WindowInfo([property: JsonRequired] long Hwnd, [property: JsonRequired] string Title,
+    [property: JsonRequired] string ProcessName, [property: JsonRequired] int Pid,
+    [property: JsonRequired] int Width, [property: JsonRequired] int Height, [property: JsonRequired] OwnerRole Owner);
+public sealed record ListWindowsResult([property: JsonRequired] IReadOnlyList<WindowInfo> Windows);
+public sealed record StartProjectionResult([property: JsonRequired] long Hwnd,
+    [property: JsonRequired] string ChannelPath, [property: JsonRequired] int CapacityBytes);
+public sealed record StopProjectionResult([property: JsonRequired] long Hwnd, [property: JsonRequired] bool Stopped);
+public sealed record SetWindowOwnerResult([property: JsonRequired] long Hwnd, [property: JsonRequired] OwnerRole Owner,
+    [property: JsonRequired] OwnerRole InputHolder);
+public sealed record SetInputOwnerResult([property: JsonRequired] OwnerRole InputHolder);
+
 // Each frame is a 32-bit little-endian byte length followed by UTF-8 JSON.
 public static class RpcMessages
 {
-    public const int MaxPayloadBytes = 16 * 1024;
+    public const int MaxPayloadBytes = 1024 * 1024;
     internal static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
     {
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         AllowDuplicateProperties = false,
-        Converters = { new JsonStringEnumConverter<RpcAction>(allowIntegerValues: false) }
+        Converters = { new JsonStringEnumConverter<RpcAction>(allowIntegerValues: false), new JsonStringEnumConverter<OwnerRole>(allowIntegerValues: false) }
     };
 
     public static async Task WriteAsync<T>(Stream stream, T message, CancellationToken cancellationToken = default)
