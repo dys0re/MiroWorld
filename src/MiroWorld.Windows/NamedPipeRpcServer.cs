@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Text.Json;
 using MiroWorld.Core;
 
@@ -6,7 +6,7 @@ namespace MiroWorld.Windows;
 
 public sealed class NamedPipeRpcServer(string pipeName, int parentSessionId, ISessionValidator sessionValidator)
 {
-    public async Task RunAsync(Func<RpcRequest, RpcResponse> dispatch, CancellationToken cancellationToken = default)
+    public async Task RunAsync(Func<RpcRequest, RpcResponse> dispatch, CancellationToken cancellationToken = default, Action? onDisconnect = null)
     {
         ArgumentNullException.ThrowIfNull(dispatch);
         using var pipe = ChildSessionPipeSecurity.CreateServer(pipeName);
@@ -14,9 +14,10 @@ public sealed class NamedPipeRpcServer(string pipeName, int parentSessionId, ISe
         {
             await pipe.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
             var shutdownPending = false;
+            var authorized = false;
             try
             {
-                if (!sessionValidator.IsAllowed(pipe, parentSessionId))
+                if (!(authorized = sessionValidator.IsAllowed(pipe, parentSessionId)))
                     continue;
 
                 while (true)
@@ -26,7 +27,9 @@ public sealed class NamedPipeRpcServer(string pipeName, int parentSessionId, ISe
                     var request = await RpcMessages.ReadAsync<RpcRequest>(pipe, deadline.Token).ConfigureAwait(false);
                     if (request is null)
                         break;
-                    var response = request.Id == Guid.Empty || (request.Action != RpcAction.LaunchApp && request.AppKey is not null)
+                    var windowAction = request.Action is RpcAction.StartProjection or RpcAction.StopProjection or RpcAction.SetWindowOwner;
+                    var response = request.Id == Guid.Empty || (request.Action != RpcAction.LaunchApp && request.AppKey is not null) ||
+                        (!windowAction && request.Hwnd is not null) || (request.Action != RpcAction.SetWindowOwner && request.Owner is not null)
                         ? RpcResponse.Reject(request.Id, "Invalid request fields.")
                         : dispatch(request);
                     await RpcMessages.WriteAsync(pipe, response, deadline.Token).ConfigureAwait(false);
@@ -47,6 +50,8 @@ public sealed class NamedPipeRpcServer(string pipeName, int parentSessionId, ISe
             }
             finally
             {
+                if (authorized)
+                    onDisconnect?.Invoke();
                 if (!shutdownPending)
                     pipe.Disconnect();
             }

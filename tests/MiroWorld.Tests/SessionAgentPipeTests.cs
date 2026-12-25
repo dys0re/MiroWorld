@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Globalization;
 using System.IO.Pipes;
 using MiroWorld.Core;
@@ -163,6 +163,156 @@ public sealed class SessionAgentPipeTests
             Assert.Equal(WorkspaceState.ConnectedReadOnly, workspace.State);
         }
         finally { await StopAsync(server, budget); }
+    }
+
+    private static readonly WindowInfo TestWindow = new(0x101, "Test Child", "fixture", 123, 4, 4, OwnerRole.Agent);
+
+    [Fact]
+    public async Task M2RequestsRoundTripAndDeliverFrameOverRealFileMapping()
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var name = $"MiroWorld-test-{Guid.NewGuid():N}";
+        var session = WtsChildSessionService.CurrentSessionId;
+        var server = new SessionAgentServer(name, session, new NamedPipeSessionValidator(), () => [TestWindow], new TestCapture())
+            .RunAsync(budget.Token);
+        try
+        {
+            using var rpc = await new NamedPipeRpcClient(name, session, Environment.ProcessId).ConnectAsync(CallTimeout, budget.Token);
+            Task<RpcResponse> Send(RpcAction action, long? hwnd = null, OwnerRole? owner = null) =>
+                rpc.SendAsync(RpcRequest.Create(action, hwnd: hwnd, owner: owner), CallTimeout, budget.Token);
+            Assert.Equal(TestWindow, Assert.Single((await Send(RpcAction.ListWindows)).ReadResult<ListWindowsResult>().Windows));
+            var owner = (await Send(RpcAction.SetWindowOwner, TestWindow.Hwnd, OwnerRole.Human)).ReadResult<SetWindowOwnerResult>();
+            Assert.Equal(new SetWindowOwnerResult(TestWindow.Hwnd, OwnerRole.Human, OwnerRole.Human), owner);
+            Assert.Equal(TestWindow with { Owner = OwnerRole.Human },
+                Assert.Single((await Send(RpcAction.ListWindows)).ReadResult<ListWindowsResult>().Windows));
+            var projected = (await Send(RpcAction.StartProjection, TestWindow.Hwnd)).ReadResult<StartProjectionResult>();
+            Assert.Equal(TestWindow.Hwnd, projected.Hwnd);
+            Assert.Equal(projected, (await Send(RpcAction.StartProjection, TestWindow.Hwnd)).ReadResult<StartProjectionResult>());
+            using (var reader = SharedMemoryFrameChannel.OpenReader(projected.ChannelPath, projected.CapacityBytes))
+            {
+                var bytes = Array.Empty<byte>();
+                uint? sequence = null;
+                FrameInfo frame;
+                while (!reader.TryReadFrame(ref bytes, out frame, ref sequence))
+                    await Task.Delay(10, budget.Token);
+                Assert.Equal(new FrameInfo(4, 4, 16, 1234), frame);
+                Assert.Equal(Enumerable.Repeat((byte)42, 64), bytes);
+            }
+            Assert.Equal(new StopProjectionResult(TestWindow.Hwnd, true),
+                (await Send(RpcAction.StopProjection, TestWindow.Hwnd)).ReadResult<StopProjectionResult>());
+            Assert.False(File.Exists(projected.ChannelPath));
+            Assert.False((await Send(RpcAction.StopProjection, TestWindow.Hwnd)).ReadResult<StopProjectionResult>().Stopped);
+        }
+        finally { await StopAsync(server, budget); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DisconnectOrShutdownDisposesActiveProjectionAndClearsLeases(bool shutdown)
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var name = $"MiroWorld-test-{Guid.NewGuid():N}";
+        var session = WtsChildSessionService.CurrentSessionId;
+        var server = new SessionAgentServer(name, session, new NamedPipeSessionValidator(), () => [TestWindow], new TestCapture())
+            .RunAsync(budget.Token);
+        try
+        {
+            var client = new NamedPipeRpcClient(name, session);
+            string path;
+            using (var rpc = await client.ConnectAsync(CallTimeout, budget.Token))
+            {
+                var assigned = await rpc.SendAsync(RpcRequest.Create(RpcAction.SetWindowOwner, hwnd: TestWindow.Hwnd, owner: OwnerRole.Human),
+                    CallTimeout, budget.Token);
+                Assert.Equal(OwnerRole.Human, assigned.ReadResult<SetWindowOwnerResult>().InputHolder);
+                var result = await rpc.SendAsync(RpcRequest.Create(RpcAction.StartProjection, hwnd: TestWindow.Hwnd), CallTimeout, budget.Token);
+                path = result.ReadResult<StartProjectionResult>().ChannelPath;
+                Assert.True(File.Exists(path));
+                if (shutdown)
+                {
+                    Assert.True((await rpc.SendAsync(RpcRequest.Create(RpcAction.Shutdown), CallTimeout, budget.Token))
+                        .ReadResult<ShutdownResult>().Accepted);
+                    Assert.False(File.Exists(path));
+                }
+            }
+            if (shutdown)
+                await server.WaitAsync(budget.Token);
+            else
+            {
+                var (response, _) = await client.SendAsync(RpcRequest.Create(RpcAction.ListWindows), CallTimeout, budget.Token);
+                Assert.Equal(TestWindow, Assert.Single(response.ReadResult<ListWindowsResult>().Windows));
+                Assert.False(File.Exists(path));
+            }
+        }
+        finally { await StopAsync(server, budget); }
+    }
+
+    [Theory]
+    [InlineData(RpcAction.StartProjection, null, null)]
+    [InlineData(RpcAction.StartProjection, 0L, null)]
+    [InlineData(RpcAction.StartProjection, 1024L, null)]
+    [InlineData(RpcAction.StopProjection, -1L, null)]
+    [InlineData(RpcAction.SetWindowOwner, 1024L, OwnerRole.Human)]
+    [InlineData(RpcAction.SetWindowOwner, 257L, null)]
+    [InlineData(RpcAction.StartProjection, 257L, OwnerRole.Human)]
+    [InlineData(RpcAction.ListWindows, 257L, null)]
+    public async Task M2RejectsInvalidWindowRequests(RpcAction action, long? hwnd, OwnerRole? owner)
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var name = $"MiroWorld-test-{Guid.NewGuid():N}";
+        var session = WtsChildSessionService.CurrentSessionId;
+        var server = new SessionAgentServer(name, session, new NamedPipeSessionValidator(), () => [TestWindow], new TestCapture())
+            .RunAsync(budget.Token);
+        try
+        {
+            var client = new NamedPipeRpcClient(name, session);
+            var (result, _) = await client.SendAsync(RpcRequest.Create(action, hwnd: hwnd, owner: owner), CallTimeout, budget.Token);
+            Assert.False(result.Success);
+            Assert.NotNull(result.Error);
+        }
+        finally { await StopAsync(server, budget); }
+    }
+
+    [Theory]
+    [InlineData(RpcAction.ListWindows)]
+    [InlineData(RpcAction.StartProjection)]
+    [InlineData(RpcAction.StopProjection)]
+    [InlineData(RpcAction.SetWindowOwner)]
+    public async Task M2RequestsFromDisallowedSessionNeverDispatch(RpcAction action)
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var name = $"MiroWorld-test-{Guid.NewGuid():N}";
+        var session = WtsChildSessionService.CurrentSessionId;
+        var calls = 0;
+        // Real validator, deliberately expecting a different client's session ID.
+        var server = new SessionAgentServer(name, session + 1, new NamedPipeSessionValidator(), () =>
+            { Interlocked.Increment(ref calls); return [TestWindow]; }, new TestCapture()).RunAsync(budget.Token);
+        try
+        {
+            using var pipe = ChildSessionPipeSecurity.CreateClient(name);
+            await pipe.ConnectAsync(budget.Token);
+            var rejected = await Record.ExceptionAsync(async () =>
+            {
+                await RpcMessages.WriteAsync(pipe, RpcRequest.Create(action, hwnd: action == RpcAction.ListWindows ? null : TestWindow.Hwnd,
+                    owner: action == RpcAction.SetWindowOwner ? OwnerRole.Human : null), budget.Token);
+                Assert.Null(await RpcMessages.ReadAsync<RpcResponse>(pipe, budget.Token));
+            });
+            if (rejected is not null)
+                Assert.IsAssignableFrom<IOException>(rejected);
+            Assert.Equal(0, Volatile.Read(ref calls));
+        }
+        finally { await StopAsync(server, budget); }
+    }
+
+    private sealed class TestCapture : IWindowFrameCapture
+    {
+        public bool TryCapture(WindowInfo window, int capacityBytes, ref byte[] scratch, out FrameInfo info)
+        {
+            info = new FrameInfo(4, 4, 16, 1234);
+            if (scratch.Length != 64)
+                scratch = Enumerable.Repeat((byte)42, 64).ToArray();
+            return true;
+        }
     }
 
     private static async Task StopAsync(Task server, CancellationTokenSource budget)
