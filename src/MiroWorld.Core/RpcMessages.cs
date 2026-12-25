@@ -29,7 +29,8 @@ public sealed record WindowInputEvent([property: JsonRequired] InputEventKind Ki
 public sealed record SendWindowInputResult(long Hwnd, bool Executed);
 public sealed record ResizeWindowResult(long Hwnd, int Width, int Height);
 public sealed record GetWindowIconResult(long Hwnd, string? IconPngBase64);
-public sealed record CaptureWindowPngResult(long Hwnd, int Width, int Height, string PngBase64);
+public sealed record CaptureWindowPngResult(long Hwnd, int Width, int Height, string PngBase64,
+    int AnchorOffsetX = 0, int AnchorOffsetY = 0, bool HasExpandedBounds = false);
 
 public sealed record RpcRequest([property: JsonRequired] Guid Id,
     [property: JsonRequired] RpcAction Action, string? AppKey = null, long? Hwnd = null, OwnerRole? Owner = null, WindowInputEvent? Input = null, int? Width = null, int? Height = null, int? TargetPid = null)

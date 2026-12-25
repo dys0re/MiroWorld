@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using MiroWorld.Core;
 
 namespace MiroWorld.Windows;
 
@@ -12,6 +13,13 @@ internal static class WindowFamilyResolver
         root != 0 && candidate != 0 && pid > 0 && pid == candidatePid &&
         (candidate == root || owned || (threadBelongs && tid != 0 && candidateTid == tid &&
             className is "#32768" or "ComboLBox"));
+
+    internal static bool AllowsMenuOrCapture(InputEventKind kind) => kind is
+        InputEventKind.MouseDown or InputEventKind.MouseUp or InputEventKind.MouseMove or
+        InputEventKind.Click or InputEventKind.DoubleClick or InputEventKind.MouseWheel;
+
+    internal static bool IsInputTargetEligible(InputEventKind kind, bool isForegroundInFamily, bool hasFamilyMenuOrCapture) =>
+        isForegroundInFamily || (AllowsMenuOrCapture(kind) && hasFamilyMenuOrCapture);
 
     internal static bool HasFamilyMenuOrCapture(nint root, int pid, out bool inMenuOrCapture)
     {

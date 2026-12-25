@@ -74,6 +74,59 @@ public sealed partial class SessionAgentPipeTests
 
 public sealed class M41ProjectionTests
 {
+    [Theory]
+    [InlineData(InputEventKind.KeyDown)]
+    [InlineData(InputEventKind.KeyUp)]
+    [InlineData(InputEventKind.TextInput)]
+    public void KeyboardInputRequiresFamilyForeground(InputEventKind kind)
+    {
+        Assert.False(WindowFamilyResolver.IsInputTargetEligible(kind, false, true));
+        Assert.True(WindowFamilyResolver.IsInputTargetEligible(kind, true, false));
+    }
+
+    [Theory]
+    [InlineData(InputEventKind.MouseDown)]
+    [InlineData(InputEventKind.MouseUp)]
+    [InlineData(InputEventKind.MouseMove)]
+    [InlineData(InputEventKind.Click)]
+    [InlineData(InputEventKind.DoubleClick)]
+    [InlineData(InputEventKind.MouseWheel)]
+    public void PointerInputCanUseFamilyMenuOrCapture(InputEventKind kind)
+    {
+        Assert.True(WindowFamilyResolver.IsInputTargetEligible(kind, false, true));
+        Assert.False(WindowFamilyResolver.IsInputTargetEligible(kind, false, false));
+    }
+
+    [Theory]
+    [InlineData(20, 10, -80, -30)]
+    [InlineData(100, 40, 0, 0)]
+    public void CuaScreenshotPixelsAreRelativeToMainWindowAnchor(int x, int y, int expectedX, int expectedY)
+    {
+        var input = new WindowInputEvent(InputEventKind.Click, OwnerRole.Agent, 0.5, 0.5, X: x, Y: y);
+        var translated = CuaHttpServer.TranslateActionRequest(input, new(501, 201, 100, 40));
+        Assert.Equal(input with { X = expectedX, Y = expectedY, NormX = null, NormY = null }, translated);
+    }
+
+    [Theory]
+    [InlineData(0.04, 0.05, 100, 40, false, -80, -30)]
+    [InlineData(0.2, 0.2, 100, 40, false, 0, 0)]
+    [InlineData(0.5, 0.75, 100, 40, false, 150, 110)]
+    [InlineData(1.0, 1.0, 0, 0, true, 500, 200)]
+    public void CuaNormalizedCoordinatesUseUnionDimensions(double nx, double ny, int offsetX, int offsetY,
+        bool hasExpandedBounds, int expectedX, int expectedY)
+    {
+        var input = new WindowInputEvent(InputEventKind.MouseWheel, OwnerRole.Agent, nx, ny, WheelDelta: 120);
+        var translated = CuaHttpServer.TranslateActionRequest(input, new(501, 201, offsetX, offsetY, hasExpandedBounds));
+        Assert.Equal(input with { X = expectedX, Y = expectedY, NormX = null, NormY = null }, translated);
+    }
+
+    [Fact]
+    public void CuaUnexpandedScreenshotPreservesNormalizedInput()
+    {
+        var input = new WindowInputEvent(InputEventKind.Click, OwnerRole.Agent, 0.5, 0.75);
+        Assert.Same(input, CuaHttpServer.TranslateActionRequest(input, new(501, 201, 0, 0)));
+    }
+
     [Fact]
     public void UnionLayoutAndFrameTransportPreserveMainAnchorAndPopupCoordinates()
     {

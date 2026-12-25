@@ -122,7 +122,8 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
             if (!frameCapture.TryCapture(window, SharedMemoryFrameChannel.MaxCapacityBytes, ref screenshotScratch, out var frame))
                 return RpcResponse.Reject(request.Id, "REJECTED: Could not capture the target window.");
             var png = WindowFramePng.Encode(frame, screenshotScratch);
-            return RpcResponse.Ok(request.Id, new CaptureWindowPngResult(window.Hwnd, frame.Width, frame.Height, png));
+            return RpcResponse.Ok(request.Id, new CaptureWindowPngResult(window.Hwnd, frame.Width, frame.Height, png,
+                frame.AnchorOffsetX, frame.AnchorOffsetY, frame.Width > window.Width || frame.Height > window.Height));
         }
         catch (Exception ex) when (ex is InvalidDataException or ArgumentException or System.Runtime.InteropServices.ExternalException)
         {
