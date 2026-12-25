@@ -21,11 +21,12 @@ public sealed class WorkspaceStateMachineTests
     }
 
     [Fact]
-    public void ThreeSuccessfulReconnectsResetOwnershipAndIncreaseCount()
+    public void ThreeSuccessfulReconnectsPreserveAgentPipeResetOwnershipAndIncreaseCount()
     {
         var state = new WorkspaceStateMachine();
         state.BeginConnect();
         state.ConfirmConnected();
+        var originalPipe = state.AgentPipeName;
         for (var count = 1; count <= 3; count++)
         {
             state.SetInteractive(true);
@@ -34,6 +35,7 @@ public sealed class WorkspaceStateMachineTests
             state.ConfirmConnected();
             Assert.Equal(WorkspaceState.ConnectedReadOnly, state.State);
             Assert.Equal(count, state.ReconnectCount);
+            Assert.Equal(originalPipe, state.AgentPipeName);
         }
     }
 

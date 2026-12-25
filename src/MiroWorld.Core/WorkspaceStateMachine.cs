@@ -9,6 +9,8 @@ public sealed class WorkspaceStateMachine
 {
     private bool hasConnected;
 
+    // The endpoint belongs to the workspace, not an individual RDP transport connection.
+    public string AgentPipeName { get; } = $"MiroWorld-M1-{Guid.NewGuid():N}";
     public WorkspaceState State { get; private set; } = WorkspaceState.Disconnected;
     public int ReconnectCount { get; private set; }
     public bool IsConnected => State is WorkspaceState.ConnectedReadOnly or WorkspaceState.ConnectedInteractive;

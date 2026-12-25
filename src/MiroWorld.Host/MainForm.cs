@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using Microsoft.Win32;
 using MiroWorld.Core;
 using MiroWorld.Windows;
 
@@ -9,13 +10,13 @@ namespace MiroWorld.Host;
 
 internal sealed class MainForm : Form
 {
+    private const string RunOnceKey = @"Software\Microsoft\Windows\CurrentVersion\RunOnce";
     private readonly WtsChildSessionService wts = new();
     private readonly WorkspaceStateMachine workspace = new();
     private readonly CancellationTokenSource lifetime = new();
     private readonly System.Windows.Forms.Timer connectionTimeout = new() { Interval = 45000 };
     private readonly int parentSession = WtsChildSessionService.CurrentSessionId;
     private readonly string userSid = WtsChildSessionService.CurrentUser.Value;
-    private readonly string pipeName = $"MiroWorld-M1-{Guid.NewGuid():N}";
     private readonly string agentPath = Path.Combine(AppContext.BaseDirectory, "MiroWorld.SessionAgent.exe");
     private readonly Panel viewport = new() { Dock = DockStyle.Fill, BackColor = Color.Black };
     private readonly Label childStatus = new() { AutoSize = true, Padding = new Padding(0, 8, 5, 0) };
@@ -37,6 +38,7 @@ internal sealed class MainForm : Form
     private bool? enabled;
     private bool busy;
     private bool disconnecting;
+    private bool agentRunOnceRegistered;
     private CancellationTokenSource? connection;
 
     public MainForm()
@@ -95,7 +97,45 @@ internal sealed class MainForm : Form
         UpdateUi();
     }
 
-    private string AgentCommand => $"\"{agentPath}\" --pipe {pipeName} --parent-session {parentSession.ToString(CultureInfo.InvariantCulture)}";
+    private string RunOnceValue => $"MiroWorldSessionAgent-{workspace.AgentPipeName}";
+    private string AgentCommand => $"\"{agentPath}\" --pipe {workspace.AgentPipeName} --parent-session {parentSession.ToString(CultureInfo.InvariantCulture)}";
+
+    private void RegisterAgentRunOnce()
+    {
+        var command = $"{AgentCommand} --only-if-not-session {parentSession.ToString(CultureInfo.InvariantCulture)}";
+        if (command.Length > 260)
+        {
+            Log("Agent RunOnce fallback unavailable: command exceeds the 260-character limit.");
+            return;
+        }
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(RunOnceKey);
+            key.SetValue(RunOnceValue, command, RegistryValueKind.String);
+            agentRunOnceRegistered = true;
+            Log("Registered the same-user RunOnce fallback for Windows logon.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            Log($"Could not register the Agent RunOnce fallback: {ex.Message}");
+        }
+    }
+
+    private void ClearAgentRunOnce()
+    {
+        if (!agentRunOnceRegistered)
+            return;
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RunOnceKey, writable: true);
+            key?.DeleteValue(RunOnceValue, throwOnMissingValue: false);
+            agentRunOnceRegistered = false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            Log($"Could not clear the Agent RunOnce fallback: {ex.Message}");
+        }
+    }
 
     private void RefreshWts()
     {
@@ -110,7 +150,7 @@ internal sealed class MainForm : Form
     {
         foreach (var clsid in RdpChildSessionHost.ProbeRegisteredClasses())
         {
-            var candidate = new RdpChildSessionHost(clsid) { Dock = DockStyle.Fill };
+            var candidate = new RdpChildSessionHost(clsid) { Dock = DockStyle.Fill, FallbackFocusTarget = log };
             try
             {
                 var init = (ISupportInitialize)candidate;
@@ -169,9 +209,15 @@ internal sealed class MainForm : Form
         {
             view ??= CreateView();
             if (File.Exists(agentPath))
+            {
                 view.SetInitialProgram(AgentCommand, AppContext.BaseDirectory);
+                RegisterAgentRunOnce();
+            }
             else
+            {
+                view.SetInitialProgram(null, null);
                 Log($"Missing agent executable: {agentPath}");
+            }
             if (reconnecting)
                 view.Reconnect();
             else
@@ -186,6 +232,7 @@ internal sealed class MainForm : Form
     private void DisconnectSession()
     {
         disconnecting = true;
+        ClearAgentRunOnce();
         connection?.Cancel();
         agent = null;
         UpdateUi();
@@ -203,6 +250,7 @@ internal sealed class MainForm : Form
 
     private void ResetConnection()
     {
+        ClearAgentRunOnce();
         connectionTimeout.Stop();
         connection?.Cancel();
         connection?.Dispose();
@@ -230,8 +278,8 @@ internal sealed class MainForm : Form
         RefreshWts();
         var expected = RequireChildSession();
         var token = connection!.Token;
-        var client = new NamedPipeRpcClient(pipeName, expected);
-        Log("Probing agent started by the RDP initial program...");
+        var client = new NamedPipeRpcClient(workspace.AgentPipeName, expected);
+        Log("Probing the workspace pipe for a running Agent (including one retained across reconnect); this does not start a process.");
         try
         {
             var (response, pid) = await client.SendAsync(RpcRequest.Create(RpcAction.Handshake), TimeSpan.FromSeconds(6), token);
@@ -241,11 +289,15 @@ internal sealed class MainForm : Form
                 string.IsNullOrWhiteSpace(identity.Version))
                 throw new UnauthorizedAccessException("Agent PID, session or User SID verification failed.");
             agent = identity;
+            ClearAgentRunOnce();
             Log($"Handshake: PID {identity.Pid}, session {identity.SessionId}, User SID matches, version {identity.Version}.");
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
-            Log("Agent did not answer. If Windows ignored the initial program, take over and run this in the child desktop:");
+            Log(agentRunOnceRegistered
+                ? "Agent probe timed out. The RunOnce fallback only runs at Windows logon, not on a plain reconnect."
+                : "Agent probe timed out. No RunOnce fallback is registered.");
+            Log("Manual fallback: take over and run this command in the child desktop, then retry Handshake:");
             Log(AgentCommand);
         }
     }
@@ -259,7 +311,7 @@ internal sealed class MainForm : Form
             var expected = RequireChildSession();
             if (expected != verified.SessionId)
                 throw new UnauthorizedAccessException("Child session changed; perform a new handshake.");
-            var client = new NamedPipeRpcClient(pipeName, expected, verified.Pid);
+            var client = new NamedPipeRpcClient(workspace.AgentPipeName, expected, verified.Pid);
             var (response, _) = await client.SendAsync(RpcRequest.Create(action, key), TimeSpan.FromSeconds(6), token);
             token.ThrowIfCancellationRequested();
             if (!response.Success)

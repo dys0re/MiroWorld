@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
@@ -43,6 +44,8 @@ public sealed class RdpChildSessionHost : AxHost
     public Guid ClassId { get; }
     public bool? FrameBufferRedirectionSupported { get; private set; }
     public bool IsInteractive { get; private set; }
+    [Browsable(false), DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Control? FallbackFocusTarget { get; set; }
     public event Action? LoginCompleted;
     public event Action<int>? SessionDisconnected;
     public event Action<int>? FatalError;
@@ -111,7 +114,7 @@ public sealed class RdpChildSessionHost : AxHost
         client.DesktopWidth = Math.Clamp(ClientSize.Width, 640, 1920);
         client.DesktopHeight = Math.Clamp(ClientSize.Height, 480, 1080);
         client.ColorDepth = 32;
-        dynamic advanced = client.AdvancedSettings7;
+        dynamic advanced = client.AdvancedSettings8;
         advanced.SmartSizing = true;
         advanced.EnableAutoReconnect = false; // Reconnection is an explicit ownership transition.
         advanced.RedirectClipboard = false;
@@ -134,7 +137,7 @@ public sealed class RdpChildSessionHost : AxHost
             extended.PutProperty("EnableFrameBufferRedirection", ref enabled);
             FrameBufferRedirectionSupported = true;
         }
-        catch (COMException ex)
+        catch (Exception ex) when (ex is COMException or ArgumentException or NotSupportedException)
         {
             FrameBufferRedirectionSupported = false;
             Diagnostic?.Invoke($"Frame-buffer redirection unavailable (0x{ex.HResult:X8}); continuing with embedded RDP.");
@@ -142,19 +145,23 @@ public sealed class RdpChildSessionHost : AxHost
 
         if (initialProgram is not null)
         {
-            try
-            {
-                secured.WorkDir = startupDirectory ?? string.Empty;
-                secured.StartProgram = initialProgram;
-            }
-            catch (COMException ex)
-            {
-                Diagnostic?.Invoke($"RDP rejected the initial program (0x{ex.HResult:X8}); start the agent inside the child desktop.");
-            }
+            TrySetStartupProperty("WorkDir", () => secured.WorkDir = startupDirectory ?? string.Empty,
+                "trying StartProgram without a custom working directory");
+            TrySetStartupProperty("StartProgram", () => secured.StartProgram = initialProgram,
+                "use the logon fallback or manual child startup");
         }
         connectRequested = true;
         try { client.Connect(); }
         catch { connectRequested = false; throw; }
+    }
+
+    private void TrySetStartupProperty(string property, Action set, string fallback)
+    {
+        try { set(); }
+        catch (Exception ex) when (ex is COMException or ArgumentException or NotSupportedException)
+        {
+            Diagnostic?.Invoke($"RDP rejected {property} (0x{ex.HResult:X8}); {fallback}.");
+        }
     }
 
     public void Disconnect()
@@ -169,13 +176,56 @@ public sealed class RdpChildSessionHost : AxHost
 
     public void SetInteractive(bool interactive)
     {
-        if (!interactive && ContainsFocus)
-            Parent?.SelectNextControl(this, forward: true, tabStopOnly: true, nested: true, wrap: true);
+        var hwnd = IsHandleCreated ? Handle : IntPtr.Zero;
+        var releaseFocus = !interactive && (IsInteractive || HasNativeFocus(hwnd));
         IsInteractive = interactive;
-        TabStop = interactive;
-        // Disables the ActiveX window subtree, not just WinForms mouse events. Disabled windows still paint.
+        // Disable the native ActiveX subtree before moving keyboard focus out of it.
+        if (!interactive && hwnd != IntPtr.Zero)
+            EnableWindow(hwnd, false);
         Enabled = interactive;
+        TabStop = interactive;
+        if (!releaseFocus)
+            return;
+
+        var target = FallbackFocusTarget;
+        if (target is not null && target != this && !Contains(target) && target.CanFocus)
+        {
+            target.Focus();
+            if (HasNativeFocus(hwnd))
+            {
+                SetFocus(target.Handle);
+                Diagnostic?.Invoke(HasNativeFocus(hwnd)
+                    ? "Win32 SetFocus failed to release native RDP keyboard focus."
+                    : "Released native RDP keyboard focus with Win32 SetFocus.");
+            }
+        }
+        else if (HasNativeFocus(hwnd))
+        {
+            Diagnostic?.Invoke("Native RDP keyboard focus remains; no safe focus target is available.");
+        }
     }
+
+    private static bool HasNativeFocus(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+            return false;
+        var focused = GetFocus();
+        return focused != IntPtr.Zero && (focused == hwnd || IsChild(hwnd, focused));
+    }
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnableWindow(IntPtr hwnd, [MarshalAs(UnmanagedType.Bool)] bool enable);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern IntPtr GetFocus();
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsChild(IntPtr parent, IntPtr window);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern IntPtr SetFocus(IntPtr hwnd);
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData) =>
         !IsInteractive || base.ProcessCmdKey(ref msg, keyData);
