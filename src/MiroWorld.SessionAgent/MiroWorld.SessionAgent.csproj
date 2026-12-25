@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../MiroWorld.Core/MiroWorld.Core.csproj" />
+    <ProjectReference Include="../MiroWorld.Windows/MiroWorld.Windows.csproj" />
+  </ItemGroup>
+</Project>
