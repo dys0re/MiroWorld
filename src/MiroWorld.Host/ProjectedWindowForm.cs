@@ -9,6 +9,8 @@ namespace MiroWorld.Host;
 internal sealed class ProjectedWindowForm : Form
 {
     private const int WmNcCalcSize = 0x0083, WmNcHitTest = 0x0084, WmNcLeftDown = 0x00A1;
+    private const int WmInputLangChange = 0x0051, WmImeStartComposition = 0x010D,
+        WmImeEndComposition = 0x010E, WmImeComposition = 0x010F;
     private const int HtClient = 1, HtCaption = 2;
     private readonly string appId;
     private readonly IFrameTransport channel;
@@ -16,7 +18,8 @@ internal sealed class ProjectedWindowForm : Form
     private readonly TaskbarUnityBridge taskbar = new();
     private readonly ToolTip readOnlyTip = new() { IsBalloon = true, ShowAlways = true };
     private readonly HashSet<MouseButtons> heldButtons = [];
-    private readonly HashSet<Keys> forwardedKeys = [];
+    private readonly ModifierDeferredTracker keyboard = new();
+    private readonly ProjectionTextAssembler textAssembler = new();
     private Bitmap? bitmap;
     private CaptionDragRect caption;
     private Point frameAnchor, appliedAnchor;
@@ -30,7 +33,12 @@ internal sealed class ProjectedWindowForm : Form
     private long pendingResize;
     private bool inSizeMove;
     private bool disposed;
-    private char? highSurrogate;
+    private bool imeComposing, resettingInput, active, updatingImePos;
+    private Point? lastHumanClick;
+
+    protected override bool CanEnableIme => true;
+    private bool CanForwardHumanInput => !disposed && !Disposing && !resettingInput &&
+        OwnerRole == OwnerRole.Human && active && Focused;
 
     public OwnerRole OwnerRole { get; private set; }
     public event Action? ToggleOwner;
@@ -81,14 +89,7 @@ internal sealed class ProjectedWindowForm : Form
         MouseUp += (_, e) => ForwardMouse(InputEventKind.MouseUp, e);
         MouseWheel += (_, e) => ForwardMouse(InputEventKind.MouseWheel, e);
         KeyDown += (_, e) => ForwardKeyDown(e);
-        KeyUp += (_, e) =>
-        {
-            if (OwnerRole == OwnerRole.Human && forwardedKeys.Remove(e.KeyCode))
-            {
-                e.Handled = true;
-                InputEvent?.Invoke(new(InputEventKind.KeyUp, OwnerRole.Human, VirtualKey: (ushort)e.KeyCode));
-            }
-        };
+        KeyUp += (_, e) => ForwardKeyUp(e);
         KeyPress += (_, e) => ForwardText(e);
         ResizeBegin += (_, _) =>
         {
@@ -129,17 +130,117 @@ internal sealed class ProjectedWindowForm : Form
         DwmSetWindowAttribute(Handle, 34, 0xFFFFFFFEu, sizeof(uint)); // DWMWA_BORDER_COLOR / DWMWA_COLOR_NONE
         DwmSetWindowAttribute(Handle, 33, 1, sizeof(uint)); // DWMWA_WINDOW_CORNER_PREFERENCE / DWMWCP_DONOTROUND
         ApplyIcon();
+        ApplyImeState();
     }
 
     protected override void OnHandleDestroyed(EventArgs e)
     {
+        ResetHumanInput(emitKeyUp: false);
         taskbar.DetachWindow();
         base.OnHandleDestroyed(e);
+    }
+
+    protected override void OnActivated(EventArgs e)
+    {
+        active = true;
+        base.OnActivated(e);
+        ApplyImeState();
+    }
+
+    protected override void OnGotFocus(EventArgs e)
+    {
+        base.OnGotFocus(e);
+        ApplyImeState();
+    }
+
+    protected override void OnLostFocus(EventArgs e)
+    {
+        base.OnLostFocus(e);
+        ResetHumanInput(emitKeyUp: OwnerRole == OwnerRole.Human);
+    }
+
+    protected override void OnDeactivate(EventArgs e)
+    {
+        active = false;
+        ResetHumanInput(emitKeyUp: OwnerRole == OwnerRole.Human);
+        base.OnDeactivate(e);
+    }
+
+    private void ApplyImeState()
+    {
+        if (disposed || Disposing || !IsHandleCreated || resettingInput)
+            return;
+        if (!CanForwardHumanInput)
+        {
+            ImeMode = ImeMode.Disable;
+            return;
+        }
+
+        ImeMode = ImeMode.NoControl;
+        HostIme.EnsureContext(Handle);
+        UpdateImePosition();
+    }
+
+    private void UpdateImePosition()
+    {
+        if (updatingImePos || !IsHandleCreated || !CanForwardHumanInput)
+            return;
+        updatingImePos = true;
+        try { HostIme.UpdatePosition(Handle, lastHumanClick, ClientSize, DeviceDpi); }
+        finally { updatingImePos = false; }
+    }
+
+    private void ResetHumanInput(bool emitKeyUp)
+    {
+        if (resettingInput)
+            return;
+        resettingInput = true;
+        try
+        {
+            if (IsHandleCreated)
+                HostIme.CancelComposition(Handle);
+            imeComposing = false;
+            textAssembler.Reset();
+            ReleaseKeys(emitKeyUp);
+            ImeMode = ImeMode.Disable;
+        }
+        finally { resettingInput = false; }
+    }
+
+    private void ReleaseKeys(bool emitKeyUp)
+    {
+        foreach (var input in keyboard.ReleaseAll(emitKeyUp))
+            EmitInput(input);
     }
 
     protected override void WndProc(ref Message m)
     {
         FocusDiagnostics.Trace(this, m);
+        switch (m.Msg)
+        {
+            case WmImeStartComposition:
+                if (CanForwardHumanInput)
+                {
+                    ReleaseKeys(emitKeyUp: true);
+                    imeComposing = true;
+                    UpdateImePosition();
+                }
+                base.WndProc(ref m);
+                return;
+            case WmImeComposition:
+                UpdateImePosition();
+                // WinForms KeyPress is the sole source of committed text.
+                base.WndProc(ref m);
+                return;
+            case WmImeEndComposition:
+                try { base.WndProc(ref m); }
+                finally { imeComposing = false; }
+                return;
+            case WmInputLangChange:
+                base.WndProc(ref m);
+                ApplyImeState();
+                return;
+        }
         if (m.Msg is 0xA3 or 0xA4 or 0xA5 && m.WParam == HtCaption)
         {
             m.Result = 0;
@@ -191,7 +292,16 @@ internal sealed class ProjectedWindowForm : Form
         };
     }
 
-    protected override bool IsInputKey(Keys keyData) => true;
+    protected override bool IsInputKey(Keys keyData)
+    {
+        if (imeComposing || ProjectionKeyboard.IsHostKey(keyData))
+            return base.IsInputKey(keyData);
+        return (keyData & Keys.KeyCode) is Keys.Left or Keys.Right or Keys.Up or Keys.Down or Keys.Home or
+            Keys.End or Keys.PageUp or Keys.PageDown or Keys.Tab or Keys.Enter or Keys.Escape || base.IsInputKey(keyData);
+    }
+
+    protected override bool ProcessDialogKey(Keys keyData) =>
+        !(imeComposing && (keyData & Keys.KeyCode) is Keys.Enter or Keys.Escape or Keys.Tab) && base.ProcessDialogKey(keyData);
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
@@ -234,10 +344,11 @@ internal sealed class ProjectedWindowForm : Form
         if (role != OwnerRole.Human)
         {
             heldButtons.Clear();
-            forwardedKeys.Clear();
-            highSurrogate = null;
+            ResetHumanInput(emitKeyUp: false);
             Capture = false;
         }
+        else
+            ApplyImeState();
         taskbar.UpdateOwnerState(role);
         Invalidate();
     }
@@ -280,6 +391,12 @@ internal sealed class ProjectedWindowForm : Form
                     return;
                 if (!Capture)
                     Capture = true;
+                keyboard.FlushPendingModifiers(EmitInput);
+                if (e.Button == MouseButtons.Left)
+                {
+                    lastHumanClick = e.Location;
+                    UpdateImePosition();
+                }
                 break;
             case InputEventKind.MouseUp:
                 if (button is null || !heldButtons.Remove(e.Button))
@@ -308,36 +425,33 @@ internal sealed class ProjectedWindowForm : Form
 
     private void ForwardKeyDown(KeyEventArgs e)
     {
-        if (OwnerRole != OwnerRole.Human)
-            return;
-        // Printable keys use KeyPress/Unicode, not both a virtual key and text.
-        var key = e.KeyCode;
-        var printable = key is >= Keys.A and <= Keys.Z or >= Keys.D0 and <= Keys.D9 or
-            >= Keys.NumPad0 and <= Keys.Divide or >= Keys.OemSemicolon and <= Keys.OemBackslash or Keys.Space;
-        if (!forwardedKeys.Contains(key) && printable && !e.Control && !e.Alt)
-            return;
-        forwardedKeys.Add(key);
-        e.SuppressKeyPress = true;
-        InputEvent?.Invoke(new(InputEventKind.KeyDown, OwnerRole.Human, VirtualKey: (ushort)key));
+        var winHeld = (GetKeyState(0x5B) & 0x8000) != 0 || (GetKeyState(0x5C) & 0x8000) != 0;
+        var route = ProjectionKeyboard.ClassifyKeyDown(e.KeyCode, e.Modifiers, CanForwardHumanInput, imeComposing, winHeld);
+        if (route == ProjectionKeyRoute.Raw &&
+            (e.Control || e.Alt || e.KeyCode is Keys.Enter or Keys.Escape or Keys.Tab or Keys.Back))
+            e.SuppressKeyPress = true;
+        keyboard.KeyDown(e.KeyCode, route, EmitInput);
+    }
+
+    private void ForwardKeyUp(KeyEventArgs e)
+    {
+        if (CanForwardHumanInput && keyboard.KeyUp(e.KeyCode) is { } input)
+        {
+            e.Handled = true;
+            EmitInput(input);
+        }
     }
 
     private void ForwardText(KeyPressEventArgs e)
     {
-        if (OwnerRole != OwnerRole.Human || char.IsControl(e.KeyChar))
+        if (!CanForwardHumanInput)
             return;
         e.Handled = true;
-        if (char.IsHighSurrogate(e.KeyChar))
-        {
-            highSurrogate = e.KeyChar;
-            return;
-        }
-        var high = highSurrogate;
-        highSurrogate = null;
-        if (!char.IsLowSurrogate(e.KeyChar))
-            InputEvent?.Invoke(new(InputEventKind.TextInput, OwnerRole.Human, Text: e.KeyChar.ToString()));
-        else if (high is { } h)
-            InputEvent?.Invoke(new(InputEventKind.TextInput, OwnerRole.Human, Text: string.Concat(h, e.KeyChar)));
+        if (textAssembler.Push(e.KeyChar) is { } text)
+            EmitInput(new(InputEventKind.TextInput, OwnerRole.Human, Text: text));
     }
+
+    private void EmitInput(WindowInputEvent input) => InputEvent?.Invoke(input);
 
     internal void ReadFrame()
     {
@@ -426,6 +540,7 @@ internal sealed class ProjectedWindowForm : Form
     [DllImport("user32.dll")]
     private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] private static extern short GetKeyState(int virtualKey);
     [DllImport("user32.dll", EntryPoint = "SendMessageW")]
     private static extern nint SendMessage(nint hwnd, uint message, nint wParam, nint lParam);
     [DllImport("dwmapi.dll")]
