@@ -152,7 +152,8 @@ public sealed class CuaHttpServer : IDisposable
         {
             var error = reply.Error ?? "Agent rejected the command.";
             var status = error.StartsWith("CONFLICT:", StringComparison.Ordinal) ? 409 :
-                error.StartsWith("NOT_FOUND:", StringComparison.Ordinal) ? 404 :
+                error.StartsWith("NOT_FOUND:", StringComparison.Ordinal) ||
+                error.StartsWith("WINDOW_GONE:", StringComparison.Ordinal) ? 404 :
                 error.StartsWith("INVALID:", StringComparison.Ordinal) ? 400 : 422;
             await ErrorAsync(response, status, error, token).ConfigureAwait(false);
             return;

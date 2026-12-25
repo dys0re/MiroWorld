@@ -435,7 +435,7 @@ internal sealed partial class MainForm : Form
     }
 
     private static bool IsOperational(Exception ex) => ex is ExternalException or InvalidOperationException
-        or IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException
+        or InvalidDataException or IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException
         or System.Text.Json.JsonException or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException;
 
     private string FrameBufferStatus => view?.FrameBufferRedirectionSupported switch

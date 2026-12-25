@@ -37,8 +37,10 @@ internal sealed class ProjectedWindowForm : Form
     public event Action<WindowInputEvent>? InputEvent;
     public event Action<int, int>? ResizeRequested;
 
+    internal int TargetPid { get; }
     public ProjectedWindowForm(WindowInfo window, IFrameTransport channel)
     {
+        TargetPid = window.Pid;
         this.channel = channel;
         appId = $"MiroWorld.Projection.P{Environment.ProcessId}.W{window.Hwnd:X}";
         AutoScaleMode = AutoScaleMode.None;

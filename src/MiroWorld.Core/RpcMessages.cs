@@ -32,10 +32,10 @@ public sealed record GetWindowIconResult(long Hwnd, string? IconPngBase64);
 public sealed record CaptureWindowPngResult(long Hwnd, int Width, int Height, string PngBase64);
 
 public sealed record RpcRequest([property: JsonRequired] Guid Id,
-    [property: JsonRequired] RpcAction Action, string? AppKey = null, long? Hwnd = null, OwnerRole? Owner = null, WindowInputEvent? Input = null, int? Width = null, int? Height = null)
+    [property: JsonRequired] RpcAction Action, string? AppKey = null, long? Hwnd = null, OwnerRole? Owner = null, WindowInputEvent? Input = null, int? Width = null, int? Height = null, int? TargetPid = null)
 {
-    public static RpcRequest Create(RpcAction action, string? appKey = null, long? hwnd = null, OwnerRole? owner = null, WindowInputEvent? input = null, int? width = null, int? height = null) =>
-        new(Guid.NewGuid(), action, appKey, hwnd, owner, input, width, height);
+    public static RpcRequest Create(RpcAction action, string? appKey = null, long? hwnd = null, OwnerRole? owner = null, WindowInputEvent? input = null, int? width = null, int? height = null, int? targetPid = null) =>
+        new(Guid.NewGuid(), action, appKey, hwnd, owner, input, width, height, targetPid);
 }
 
 public sealed record RpcResponse([property: JsonRequired] Guid Id,

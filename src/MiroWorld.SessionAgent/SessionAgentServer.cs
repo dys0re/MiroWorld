@@ -69,14 +69,14 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
     }
 
     // Looking up an action target must not register a new or reused HWND.
-    private WindowInfo? FindWindow(long? hwnd) => hwnd is > 0
-        ? ReconcileLiveWindows().FirstOrDefault(window => window.Hwnd == hwnd)
+    private WindowInfo? FindWindow(RpcRequest request) => request.Hwnd is > 0 and var hwnd
+        ? ReconcileLiveWindows().FirstOrDefault(window => window.Hwnd == hwnd && (request.TargetPid is null || request.TargetPid == window.Pid))
         : null;
 
     // The pipe dispatch loop is serial: no lease transition can interleave with the native call.
     private RpcResponse SendWindowInput(RpcRequest request)
     {
-        if (FindWindow(request.Hwnd) is not { } window)
+        if (FindWindow(request) is not { } window)
             return WindowNotFound(request);
         if (request.Input is not { } input || !input.IsValid())
             return RpcResponse.Reject(request.Id, "INVALID: A valid input event is required.");
@@ -89,7 +89,7 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
 
     private RpcResponse ResizeWindow(RpcRequest request)
     {
-        if (FindWindow(request.Hwnd) is not { } window)
+        if (FindWindow(request) is not { } window)
             return WindowNotFound(request);
         if (!ownership.CanExecuteInput(window.Hwnd, window.Pid, OwnerRole.Human, out var reason))
             return RpcResponse.Reject(request.Id, "CONFLICT: " + reason);
@@ -104,7 +104,7 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
 
     private RpcResponse GetWindowIcon(RpcRequest request)
     {
-        if (FindWindow(request.Hwnd) is not { } window)
+        if (FindWindow(request) is not { } window)
             return WindowNotFound(request);
         var png = windowIcons.GetIconPng(window);
         return RpcResponse.Ok(request.Id, new GetWindowIconResult(window.Hwnd,
@@ -113,7 +113,7 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
 
     private RpcResponse CaptureWindowPng(RpcRequest request)
     {
-        if (FindWindow(request.Hwnd) is not { } window)
+        if (FindWindow(request) is not { } window)
             return WindowNotFound(request);
         try
         {
@@ -129,14 +129,16 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
     }
 
     private static RpcResponse WindowNotFound(RpcRequest request) => request.Hwnd is > 0
-        ? RpcResponse.Reject(request.Id, "NOT_FOUND: HWND is not a visible top-level window in this session.")
+        ? RpcResponse.Reject(request.Id, request.Action != RpcAction.GetWindowIcon && request.Hwnd <= uint.MaxValue
+            ? "WINDOW_GONE: Target window is no longer visible or has closed."
+            : "NOT_FOUND: HWND is not a visible top-level window in this session.")
         : RpcResponse.Reject(request.Id, "INVALID: A positive HWND is required.");
 
     private RpcResponse StartProjection(RpcRequest request)
     {
-        var window = FindWindow(request.Hwnd);
+        var window = FindWindow(request);
         if (window is null)
-            return RpcResponse.Reject(request.Id, "HWND is not a visible top-level window in this session.");
+            return WindowNotFound(request);
         if (projections.TryGetValue(window.Hwnd, out var existing))
         {
             if (existing.Window.Pid == window.Pid)
@@ -170,7 +172,9 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
 
     private RpcResponse SetWindowOwner(RpcRequest request)
     {
-        if (request.Owner is not { } owner || !Enum.IsDefined(owner) || FindWindow(request.Hwnd) is not { } window)
+        if (FindWindow(request) is not { } window)
+            return WindowNotFound(request);
+        if (request.Owner is not { } owner || !Enum.IsDefined(owner))
             return RpcResponse.Reject(request.Id, "A visible HWND and valid owner are required.");
         var result = ownership.SetWindowOwner(window.Hwnd, window.Pid, owner);
         if (owner == OwnerRole.Human && !injector.TryActivateWindow(window, out var error))

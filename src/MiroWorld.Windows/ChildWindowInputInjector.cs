@@ -53,8 +53,8 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
                     point.Y < top || (long)point.Y >= (long)top + height)
                     return Fail("The target point is not on the visible target window.", out error);
                 var hit = WindowFromPoint(point);
-                if (hit == 0 || !IsOwnedTargetHit(hwnd, GetAncestor(hit, 2), GetAncestor(hit, 3),
-                        WindowEnumerator.IsSameProcess(hit, window.Pid))) // GA_ROOT, GA_ROOTOWNER
+                if (hit == 0 || !WindowEnumerator.IsSameProcess(hit, window.Pid) ||
+                    !WindowFamilyResolver.Resolve(hwnd, window.Pid).Contains(GetAncestor(hit, 2)))
                     return Fail("The target point is not on the visible target window.", out error);
                 if (!SetCursorPos(point.X, point.Y))
                     return Fail($"SetCursorPos failed (Win32 {Marshal.GetLastWin32Error()}).", out error);
@@ -94,6 +94,9 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
         {
             return Fail("Could not verify target window identity.", out error);
         }
+        error = string.Empty;
+        if (WindowFamilyResolver.IsInMenuOrCapture(hwnd) || StillForeground(hwnd, window.Pid))
+            return true;
         if (IsIconic(hwnd))
             ShowWindow(hwnd, SwRestore);
 
@@ -126,7 +129,8 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
     }
 
     private static bool StillForeground(nint hwnd, int pid) =>
-        GetForegroundWindow() == hwnd && WindowEnumerator.IsSameProcess(hwnd, pid);
+        WindowEnumerator.IsSameProcess(hwnd, pid) &&
+        (GetForegroundWindow() == hwnd || WindowFamilyResolver.Resolve(hwnd, pid).Contains(GetForegroundWindow()));
 
     private static bool Fail(string message, out string error) { error = message; return false; }
     private static int ResolveCoordinate(int? pixel, double? norm, int length) => pixel is { } p
