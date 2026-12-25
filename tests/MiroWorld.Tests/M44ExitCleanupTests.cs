@@ -69,6 +69,37 @@ public sealed class M44ExitCleanupTests
         Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(2), $"Logoff took {elapsed.Elapsed}.");
     }
 
+    [Fact]
+    public async Task SlowQueryDoesNotBlockExitOrStartLogoffAfterTimeout()
+    {
+        var releaseQuery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queryReturning = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var logoffCalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var elapsed = Stopwatch.StartNew();
+        var result = MainForm.TryLogoffChildSessionOnExit(ParentSession, () =>
+        {
+            WaitForQueryRelease(releaseQuery.Task);
+            queryReturning.SetResult();
+            return ChildSession;
+        }, _ =>
+        {
+            logoffCalled.SetResult();
+            return true;
+        }, TimeSpan.FromMilliseconds(500));
+        elapsed.Stop();
+        releaseQuery.SetResult();
+
+        Assert.False(result);
+        Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(2), $"Lookup took {elapsed.Elapsed}.");
+        await queryReturning.Task.WaitAsync(Timeout);
+        await Task.WhenAny(logoffCalled.Task, Task.Delay(250));
+        Assert.False(logoffCalled.Task.IsCompleted);
+    }
+
+    private static void WaitForQueryRelease(Task release) =>
+        release.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+
     private static Exception OperationalFailure(bool win32Failure) =>
         win32Failure ? new Win32Exception(5) : new InvalidOperationException("WTS is unavailable.");
 }

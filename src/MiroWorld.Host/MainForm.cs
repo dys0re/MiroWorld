@@ -484,15 +484,22 @@ internal sealed partial class MainForm : Form
         if (timeout < TimeSpan.Zero)
             return false;
 
+        using var deadline = new CancellationTokenSource();
+        var token = deadline.Token;
         try
         {
-            if (getChildSessionId() is not { } targetSession || targetSession <= 0 || targetSession == parentSessionId)
-                return false;
+            deadline.CancelAfter(timeout);
+            return Task.Run(() =>
+            {
+                if (getChildSessionId() is not { } targetSession || targetSession <= 0 || targetSession == parentSessionId)
+                    return false;
 
-            return Task.Run(() => logoffSession(targetSession)).WaitAsync(timeout).GetAwaiter().GetResult();
+                // A native lookup can finish after the shutdown deadline. Do not start logoff then.
+                return !token.IsCancellationRequested && logoffSession(targetSession);
+            }, token).WaitAsync(token).GetAwaiter().GetResult();
         }
         catch (Exception ex) when (ex is ExternalException or InvalidOperationException or ArgumentOutOfRangeException
-            or AggregateException or TimeoutException or OverflowException)
+            or AggregateException or TimeoutException or OverflowException or OperationCanceledException)
         {
             return false;
         }
