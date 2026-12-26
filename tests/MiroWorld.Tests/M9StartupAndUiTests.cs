@@ -1,3 +1,4 @@
+using System.Drawing;
 using System.IO;
 using MiroWorld.Host;
 using HandshakeTimeout = MiroWorld.Host.MainForm.AgentHandshakeTimeoutException;
@@ -6,6 +7,38 @@ namespace MiroWorld.Tests;
 
 public sealed class M9StartupAndUiTests
 {
+    [Fact]
+    public void MaterialControlsPaintOffscreen()
+    {
+        var bounds = new RectangleF(0, 0, 80, 20);
+        using var square = MaterialTheme.CreateRoundedRectPath(bounds, -10);
+        using var pill = MaterialTheme.CreateRoundedRectPath(bounds, 1000);
+        using var empty = MaterialTheme.CreateRoundedRectPath(RectangleF.Empty, 16);
+        Assert.True(square.IsVisible(1, 1));
+        Assert.False(pill.IsVisible(1, 1));
+        Assert.True(pill.IsVisible(40, 10));
+        var pillBounds = pill.GetBounds();
+        Assert.Equal(bounds.X, pillBounds.X, precision: 3);
+        Assert.Equal(bounds.Y, pillBounds.Y, precision: 3);
+        Assert.Equal(bounds.Width, pillBounds.Width, precision: 3);
+        Assert.Equal(bounds.Height, pillBounds.Height, precision: 3);
+        Assert.Equal(0, empty.PointCount);
+
+        using var button = new MaterialButton { Text = "Connect", Variant = MaterialButtonVariant.Filled };
+        using var chip = new MaterialStatusChip { Text = "Workspace online", DotColor = MaterialTheme.StatusOnline };
+        using var buttonImage = new Bitmap(button.Width, button.Height);
+        using var chipImage = new Bitmap(chip.Width, chip.Height);
+        for (var i = 0; i < 8; i++)
+        {
+            button.DrawToBitmap(buttonImage, new Rectangle(Point.Empty, button.Size));
+            chip.DrawToBitmap(chipImage, new Rectangle(Point.Empty, chip.Size));
+        }
+        Assert.Equal(MaterialTheme.Surface.ToArgb(), buttonImage.GetPixel(0, 0).ToArgb());
+        Assert.Equal(MaterialTheme.Primary.ToArgb(), buttonImage.GetPixel(16, 20).ToArgb());
+        Assert.Equal(MaterialTheme.Surface.ToArgb(), chipImage.GetPixel(0, 0).ToArgb());
+        Assert.Equal(MaterialTheme.StatusOnline.ToArgb(), chipImage.GetPixel(17, 15).ToArgb());
+    }
+
     [Fact]
     public async Task FirstSuccessfulConnectionDoesNotResetOrReport()
     {

@@ -8,7 +8,7 @@ internal sealed partial class MainForm
 {
     private readonly AppUpdater updater = new();
     private readonly System.Windows.Forms.Timer updateTimer = new() { Interval = 15_000 };
-    private readonly Button checkUpdatesButton = new() { Text = "Check Updates", AutoSize = true };
+    private readonly MaterialButton checkUpdatesButton = new() { Text = "Check Updates" };
     private readonly ToolStripMenuItem checkUpdatesMenuItem = new("检查更新");
     private bool checkingForUpdates;
     private bool updating;

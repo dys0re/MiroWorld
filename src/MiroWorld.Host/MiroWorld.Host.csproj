@@ -14,7 +14,7 @@
     <PackageReference Include="Velopack" Version="1.2.161" />
   </ItemGroup>
   <ItemGroup>
-    <Content Include="..\..\assets\miroworld.ico;..\..\assets\miroworld-hero.png"
+    <Content Include="..\..\assets\miroworld.ico;..\..\assets\miroworld-icon.png"
              Link="assets\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

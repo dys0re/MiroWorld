@@ -18,18 +18,14 @@ internal sealed partial class MainForm : Form
         base.WndProc(ref m);
     }
 
-    private static readonly Color ConsoleBackground = Color.FromArgb(13, 17, 23);
-    private static readonly Color Surface = Color.FromArgb(22, 27, 34);
-    private static readonly Color SecondaryFill = Color.FromArgb(33, 38, 45);
-    private static readonly Color Border = Color.FromArgb(48, 54, 61);
-    private static readonly Color PrimaryText = Color.FromArgb(230, 237, 243);
-    private static readonly Color SecondaryText = Color.FromArgb(139, 148, 158);
-    private static readonly Color LogBackground = Color.FromArgb(11, 15, 20);
     private readonly Font consoleFont = new("Segoe UI", 9.5f);
     private readonly Font brandFont = new("Segoe UI Semibold", 16f);
+    private readonly Font subtitleFont = new("Segoe UI", 9f);
+    private readonly Font diagnosticsFont = new("Segoe UI", 8.5f);
+    private readonly Font logHeaderFont = new("Segoe UI Semibold", 9f);
     private readonly Font logFont = new("Consolas", 9f);
     private readonly Icon? applicationIcon;
-    private Image? heroImage;
+    private readonly Image? brandImage;
 
 #if DEBUG
     internal static bool IsDebugBuild => true;
@@ -46,14 +42,9 @@ internal sealed partial class MainForm : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        const int immersiveDarkMode = 20;
-        var dark = 1;
-        try { _ = DwmSetWindowAttribute(Handle, immersiveDarkMode, ref dark, sizeof(int)); }
-        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { }
+        MaterialTheme.SetWindowAttribute(Handle, 20, 1); // DWMWA_USE_IMMERSIVE_DARK_MODE
+        MaterialTheme.SetWindowAttribute(Handle, 35, 0x00181311); // DWMWA_CAPTION_COLOR (COLORREF)
     }
-
-    [DllImport("dwmapi.dll", ExactSpelling = true)]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int valueSize);
 
     private const string RunOnceKey = @"Software\Microsoft\Windows\CurrentVersion\RunOnce";
     private readonly WtsChildSessionService wts = new();
@@ -63,21 +54,27 @@ internal sealed partial class MainForm : Form
     private readonly int parentSession = WtsChildSessionService.CurrentSessionId;
     private readonly string userSid = WtsChildSessionService.CurrentUser.Value;
     private readonly string agentPath = Path.Combine(AppContext.BaseDirectory, "MiroWorld.SessionAgent.exe");
-    private readonly Panel viewport = new() { Dock = DockStyle.Fill, BackColor = Color.Black };
-    private readonly Label childStatus = new() { AutoSize = true, Padding = new Padding(10, 6, 10, 6) };
+    private readonly Panel viewport = new() { Dock = DockStyle.Fill, BackColor = MaterialTheme.SurfaceContainerLowest };
+    private readonly MaterialStatusChip childStatus = new() { AutoSize = true };
+    private readonly Label viewportEmptyState = new()
+    {
+        Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Padding = new Padding(16),
+        ForeColor = MaterialTheme.OnSurfaceVariant,
+        Text = "点击「连接工作区」或在任意文件右键选择「为 Agent 打开」"
+    };
     private readonly Label diagnostics = new() { AutoSize = true, Padding = new Padding(5) };
     private readonly TextBox log = new() { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true,
         ScrollBars = ScrollBars.Vertical, WordWrap = false, TabStop = false };
-    private readonly Button enable = new() { Text = "启用工作区 (UAC)", AutoSize = true };
-    private readonly Button connect = new() { Text = "连接工作区", AutoSize = true };
-    private readonly Button reconnect = new() { Text = "Disconnect / Reconnect", AutoSize = true };
-    private readonly Button resetChild = new() { Text = "重置工作区", AutoSize = true };
-    private readonly Button mode = new() { AutoSize = true };
-    private readonly Button handshake = new() { Text = "Start Agent / Handshake", AutoSize = true };
-    private readonly Button heartbeat = new() { Text = "Heartbeat", AutoSize = true };
-    private readonly Button notepad = new() { Text = "Launch Notepad (RPC)", AutoSize = true };
-    private readonly Button shutdown = new() { Text = "Shutdown Agent", AutoSize = true };
-    private readonly Button copyCommand = new() { Text = "Copy Agent Command", AutoSize = true };
+    private readonly MaterialButton enable = new() { Variant = MaterialButtonVariant.FilledTonal, Text = "启用工作区 (UAC)" };
+    private readonly MaterialButton connect = new() { Variant = MaterialButtonVariant.Filled, Text = "连接工作区" };
+    private readonly MaterialButton reconnect = new() { Text = "Disconnect / Reconnect" };
+    private readonly MaterialButton resetChild = new() { Text = "重置工作区" };
+    private readonly MaterialButton mode = new();
+    private readonly MaterialButton handshake = new() { Text = "Start Agent / Handshake" };
+    private readonly MaterialButton heartbeat = new() { Text = "Heartbeat" };
+    private readonly MaterialButton notepad = new() { Text = "Launch Notepad (RPC)" };
+    private readonly MaterialButton shutdown = new() { Text = "Shutdown Agent" };
+    private readonly MaterialButton copyCommand = new() { Text = "Copy Agent Command" };
     private RdpChildSessionHost? view;
     private HandshakeResult? agent;
     private int? childSession;
@@ -95,52 +92,20 @@ internal sealed partial class MainForm : Form
         Text = "MiroWorld";
         applicationIcon = LoadApplicationIcon();
         Icon = applicationIcon ?? SystemIcons.Application;
+        brandImage = MaterialTheme.LoadBrandIcon() ?? (applicationIcon ?? SystemIcons.Application).ToBitmap();
         ShowInTaskbar = !options.StartInTray;
         Size = new Size(1120, 780);
-        MinimumSize = new Size(680, 480);
-        BackColor = ConsoleBackground;
-        ForeColor = PrimaryText;
+        MinimumSize = new Size(680, IsDebugBuild ? 700 : 600);
+        BackColor = MaterialTheme.Surface;
+        ForeColor = MaterialTheme.OnSurface;
+        Padding = new Padding(20);
         Font = consoleFont;
 
         checkUpdatesButton.Text = "检查更新";
-        childStatus.BackColor = SecondaryFill;
-        childStatus.Margin = new Padding(4, 5, 8, 3);
-        diagnostics.ForeColor = SecondaryText;
-        log.BackColor = LogBackground;
-        log.ForeColor = SecondaryText;
-        log.Font = logFont;
-        log.BorderStyle = BorderStyle.None;
-
-        var toolbar = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill,
-            BackColor = Surface, Padding = new Padding(8), Margin = new Padding(0, 0, 0, 8) };
-        toolbar.Controls.AddRange([childStatus, enable, connect, resetChild, taskViewButton, hideToTray,
-            contextMenuButton, checkUpdatesButton, copyMcpConfig, reconnect, mode, handshake, heartbeat, notepad, shutdown, copyCommand]);
-        var diagnosticBar = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill,
-            BackColor = Surface, Padding = new Padding(8, 2, 8, 2), Margin = new Padding(0, 8, 0, 0) };
-        diagnosticBar.Controls.AddRange([diagnostics, copyCuaToken]);
-        diagnosticBar.SizeChanged += (_, _) => diagnostics.MaximumSize = new Size(
-            Math.Max(1, diagnosticBar.ClientSize.Width - diagnosticBar.Padding.Horizontal - diagnostics.Margin.Horizontal), 0);
-        foreach (var button in toolbar.Controls.OfType<Button>().Append(copyCuaToken))
-            StyleButton(button, primary: button == connect);
         foreach (var button in new[] { heartbeat, notepad, shutdown, copyCommand, copyCuaToken, reconnect, handshake, mode })
             button.Visible = UiVisibility.ShowDebugControls(IsDebugBuild);
 
-        var logPanel = new Panel { Dock = DockStyle.Fill, BackColor = LogBackground, Padding = new Padding(12, 8, 12, 8), Margin = Padding.Empty };
-        logPanel.Controls.Add(log);
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(12) };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 155));
-        layout.Controls.Add(CreateHeader(), 0, 0);
-        layout.Controls.Add(toolbar, 0, 1);
-        viewport.Margin = Padding.Empty;
-        layout.Controls.Add(viewport, 0, 2);
-        layout.Controls.Add(diagnosticBar, 0, 3);
-        layout.Controls.Add(logPanel, 0, 4);
-        Controls.Add(layout);
+        Controls.Add(CreateConsoleLayout());
 
         Shown += (_, _) =>
         {
@@ -200,40 +165,103 @@ internal sealed partial class MainForm : Form
         catch (Exception ex) when (IsOperational(ex)) { return null; }
     }
 
-    private Panel CreateHeader()
+    private TableLayoutPanel CreateConsoleLayout()
     {
-        var header = new Panel { Dock = DockStyle.Fill, BackColor = Surface, Margin = Padding.Empty };
-        header.Controls.Add(new Label { Text = "MiroWorld", Font = brandFont, AutoSize = true, Location = new Point(15, 7) });
-        header.Controls.Add(new Label { Text = "Agent 工作区", ForeColor = SecondaryText, AutoSize = true, Location = new Point(17, 37) });
-
-        var heroPath = Path.Combine(AppContext.BaseDirectory, "assets", "miroworld-hero.png");
-        if (File.Exists(heroPath))
+        var toolbar = new FlowLayoutPanel
         {
-            try
-            {
-                using var source = Image.FromFile(heroPath);
-                heroImage = new Bitmap(source);
-                header.Controls.Add(new PictureBox { Image = heroImage, Dock = DockStyle.Right, Width = 250,
-                    SizeMode = PictureBoxSizeMode.Zoom, TabStop = false });
-            }
-            catch (Exception ex) when (IsOperational(ex) || ex is OutOfMemoryException)
-            {
-                // GDI+ can report an invalid image as an out-of-memory error; the text header still works.
-            }
-        }
-        return header;
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Top,
+            BackColor = MaterialTheme.SurfaceContainer
+        };
+        toolbar.Controls.AddRange([connect, taskViewButton, resetChild, copyMcpConfig, contextMenuButton,
+            hideToTray, checkUpdatesButton, enable, reconnect, mode, handshake, heartbeat, notepad, shutdown, copyCommand]);
+        var actionCard = new MaterialCard
+        {
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Fill,
+            Padding = new Padding(16, 12, 16, 12), Margin = new Padding(0, 12, 0, 0)
+        };
+        actionCard.Controls.Add(toolbar);
+
+        var viewportCard = new MaterialCard
+        {
+            Dock = DockStyle.Fill, Padding = new Padding(12), Margin = new Padding(0, 12, 0, 0)
+        };
+        viewport.Controls.Add(viewportEmptyState);
+        viewportCard.Controls.Add(viewport);
+
+        diagnostics.Font = diagnosticsFont;
+        diagnostics.ForeColor = MaterialTheme.OnSurfaceVariant;
+        var diagnosticBar = new FlowLayoutPanel
+        {
+            AutoSize = true, Dock = DockStyle.Fill, BackColor = MaterialTheme.Surface,
+            Margin = new Padding(0, 6, 0, 6)
+        };
+        diagnosticBar.Controls.AddRange([diagnostics, copyCuaToken]);
+        diagnosticBar.SizeChanged += (_, _) => diagnostics.MaximumSize = new Size(
+            Math.Max(1, diagnosticBar.ClientSize.Width - diagnostics.Margin.Horizontal), 0);
+
+        log.BackColor = MaterialTheme.SurfaceContainerLow;
+        log.ForeColor = MaterialTheme.OnSurfaceVariant;
+        log.Font = logFont;
+        log.BorderStyle = BorderStyle.None;
+        var logCard = new MaterialCard
+        {
+            Dock = DockStyle.Fill, CardFillColor = MaterialTheme.SurfaceContainerLow,
+            Padding = new Padding(16, 10, 16, 12), Margin = Padding.Empty
+        };
+        logCard.Controls.Add(log);
+        logCard.Controls.Add(new Label
+        {
+            Text = "运行日志", Dock = DockStyle.Top, Height = 24, Font = logHeaderFont,
+            ForeColor = MaterialTheme.OnSurfaceVariant
+        });
+
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5 };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 144));
+        layout.Controls.Add(CreateTopAppBar(), 0, 0);
+        layout.Controls.Add(actionCard, 0, 1);
+        layout.Controls.Add(viewportCard, 0, 2);
+        layout.Controls.Add(diagnosticBar, 0, 3);
+        layout.Controls.Add(logCard, 0, 4);
+        return layout;
     }
 
-    private static void StyleButton(Button button, bool primary)
+    private TableLayoutPanel CreateTopAppBar()
     {
-        button.FlatStyle = FlatStyle.Flat;
-        button.FlatAppearance.BorderSize = primary ? 0 : 1;
-        button.FlatAppearance.BorderColor = Border;
-        button.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(59, 130, 246) : Border;
-        button.UseVisualStyleBackColor = false;
-        button.BackColor = primary ? Color.FromArgb(37, 99, 235) : SecondaryFill;
-        button.ForeColor = primary ? Color.White : PrimaryText;
-        button.Padding = new Padding(12, 6, 12, 6);
+        var bar = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1,
+            BackColor = MaterialTheme.Surface, Margin = Padding.Empty
+        };
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        bar.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        bar.Controls.Add(new PictureBox
+        {
+            Image = brandImage, Size = new Size(40, 40), SizeMode = PictureBoxSizeMode.Zoom,
+            Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 12, 0), TabStop = false
+        }, 0, 0);
+        var titleBlock = new FlowLayoutPanel
+        {
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.TopDown,
+            WrapContents = false, Anchor = AnchorStyles.Left, Margin = Padding.Empty
+        };
+        titleBlock.Controls.Add(new Label { Text = "MiroWorld", Font = brandFont, AutoSize = true, Margin = Padding.Empty });
+        titleBlock.Controls.Add(new Label
+        {
+            Text = "Agent 独立工作区", Font = subtitleFont, ForeColor = MaterialTheme.OnSurfaceVariant,
+            AutoSize = true, Margin = Padding.Empty
+        });
+        bar.Controls.Add(titleBlock, 1, 0);
+        childStatus.Anchor = AnchorStyles.Right;
+        childStatus.Margin = Padding.Empty;
+        bar.Controls.Add(childStatus, 2, 0);
+        return bar;
     }
 
     private string RunOnceValue => $"{RunOnceCleanup.ValuePrefix}{workspace.AgentPipeName}";
@@ -621,7 +649,18 @@ internal sealed partial class MainForm : Form
         handshake.Enabled = connected && !busy;
         heartbeat.Enabled = notepad.Enabled = shutdown.Enabled = connected && agent is not null && !busy;
         copyCommand.Enabled = connected && !busy;
-        childStatus.Text = $"Child Session: {(enabled is true ? "Enabled" : enabled is false ? "Disabled" : "Unknown")}";
+        (childStatus.Text, childStatus.DotColor) = (connected, agent is not null, workspace.State, enabled) switch
+        {
+            (true, true, _, _) => ($"工作区在线 · Session {childSession}", MaterialTheme.StatusOnline),
+            (_, _, _, false) => ("子会话未启用", MaterialTheme.StatusError),
+            (true, false, _, _) => ("工作区已连接 · Agent 未验证", MaterialTheme.StatusWarning),
+            (_, _, WorkspaceState.Connecting, _) => ("正在连接子会话...", MaterialTheme.StatusConnecting),
+            (_, _, _, true) => ("工作区就绪 · 未连接", MaterialTheme.StatusWarning),
+            _ => ("工作区状态未知", MaterialTheme.StatusOffline)
+        };
+        viewportEmptyState.Visible = view is null || !(workspace.IsConnected || workspace.State == WorkspaceState.Connecting);
+        if (viewportEmptyState.Visible)
+            viewportEmptyState.BringToFront();
         diagnostics.Text = $"Parent Session ID: {parentSession}   Child Session ID: {childSession?.ToString() ?? "-"}   " +
             $"User SID: {(agent is null ? "not verified" : "match")}   State: {workspace.State}   " +
             $"Input: {(view?.IsInteractive == true ? "Interactive" : "Read-Only")}   Reconnects: {workspace.ReconnectCount}\r\n" +
@@ -687,9 +726,12 @@ internal sealed partial class MainForm : Form
         if (releaseUiResources)
         {
             applicationIcon?.Dispose();
-            heroImage?.Dispose();
+            brandImage?.Dispose();
             consoleFont.Dispose();
             brandFont.Dispose();
+            subtitleFont.Dispose();
+            diagnosticsFont.Dispose();
+            logHeaderFont.Dispose();
             logFont.Dispose();
         }
     }
