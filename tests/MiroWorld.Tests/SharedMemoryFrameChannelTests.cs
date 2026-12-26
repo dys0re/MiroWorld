@@ -93,7 +93,7 @@ public sealed class SharedMemoryFrameChannelTests
         using var writer = SharedMemoryFrameChannel.CreateWriter(64);
         var path = writer.ChannelPath;
         Assert.EndsWith(".shm", path);
-        Assert.Equal(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MiroWorld", "Frames"),
+        Assert.Equal(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MiroWorld.Data", "Frames"),
             Path.GetDirectoryName(path));
         var acl = new FileInfo(path).GetAccessControl();
         Assert.True(acl.AreAccessRulesProtected);
