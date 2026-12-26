@@ -20,7 +20,7 @@ public sealed unsafe class SharedMemoryFrameChannel : IProjectionFrameTransport
     public string ChannelPath { get; }
     public int CapacityBytes { get; }
     private static string FramesDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "MiroWorld", "Frames");
+        "MiroWorld.Data", "Frames");
 
     private SharedMemoryFrameChannel(FileStream file, string path, int capacity, bool writer)
     {

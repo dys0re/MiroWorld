@@ -343,7 +343,7 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
             }
 
             var profilesRootDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "MiroWorld", "AgentProfiles");
+                "MiroWorld.Data", "AgentProfiles");
             var (launchArguments, usedIsolatedProfile) = ApplyCrossSessionProfileIsolation(
                 launchPath, arguments, profilesRootDir, IsRunningInOtherSession);
             if (usedIsolatedProfile)
