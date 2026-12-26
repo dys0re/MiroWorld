@@ -9,6 +9,7 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" PrivateAssets="all" />
     <ProjectReference Include="../../src/MiroWorld.SessionAgent/MiroWorld.SessionAgent.csproj" />
     <ProjectReference Include="../../src/MiroWorld.Host/MiroWorld.Host.csproj" />
+    <ProjectReference Include="../../src/MiroWorld.Mcp/MiroWorld.Mcp.csproj" />
     <Using Include="Xunit" />
   </ItemGroup>
 </Project>

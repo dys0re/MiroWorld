@@ -3,6 +3,7 @@
     <Project Path="src/MiroWorld.Core/MiroWorld.Core.csproj" />
     <Project Path="src/MiroWorld.Windows/MiroWorld.Windows.csproj" />
     <Project Path="src/MiroWorld.SessionAgent/MiroWorld.SessionAgent.csproj" />
+    <Project Path="src/MiroWorld.Mcp/MiroWorld.Mcp.csproj" />
     <Project Path="src/MiroWorld.Host/MiroWorld.Host.csproj" />
   </Folder>
   <Folder Name="/tests/">

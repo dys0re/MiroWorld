@@ -419,6 +419,7 @@ internal sealed partial class MainForm : Form
                 string.IsNullOrWhiteSpace(identity.Version))
                 throw new UnauthorizedAccessException("Agent PID, session or User SID verification failed.");
             agent = identity;
+            cuaCommands?.InvalidateAll();
             agentConnection = pending;
             pending = null;
             keepAlive.Start();

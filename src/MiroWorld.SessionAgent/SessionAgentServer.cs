@@ -133,6 +133,8 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
     {
         if (FindWindow(request) is not { } window)
             return WindowNotFound(request);
+        if (request.Actor == OwnerRole.Agent && !ownership.CanExecuteInput(window.Hwnd, window.Pid, OwnerRole.Agent, out var reason))
+            return RpcResponse.Reject(request.Id, "CONFLICT: " + reason);
         try
         {
             // Keep the native DCs on the thread handling this request.

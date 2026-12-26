@@ -98,6 +98,7 @@ internal sealed partial class MainForm
 
         // Detach the pipe so in-flight RPC continuations cannot reuse or reset it.
         var rpc = agentConnection;
+        cuaCommands?.InvalidateAll();
         agentConnection = null;
         agent = null;
         connection?.Cancel();
