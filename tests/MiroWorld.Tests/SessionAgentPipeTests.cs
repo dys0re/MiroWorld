@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.IO.Pipes;
+using System.Security.Principal;
 using MiroWorld.Core;
 using MiroWorld.SessionAgent;
 using MiroWorld.Windows;
@@ -10,6 +11,14 @@ namespace MiroWorld.Tests;
 public sealed partial class SessionAgentPipeTests
 {
     private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(5);
+
+    [Fact]
+    public void CreateServerSetsActualOwnerToCurrentUser()
+    {
+        using var server = ChildSessionPipeSecurity.CreateServer($"MiroWorld-test-{Guid.NewGuid():N}");
+        var owner = server.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+        Assert.Equal(WtsChildSessionService.CurrentUser, owner);
+    }
 
     [Fact]
     public async Task LoopbackSupportsHandshakeHeartbeatAllowlistRejectionAndShutdown()

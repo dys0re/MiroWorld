@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 
 namespace MiroWorld.Windows;
@@ -21,6 +22,8 @@ public static class ChildSessionPipeSecurity
 {
     private const uint PipeRejectRemoteClients = 0x8;
     private const uint FileFlagOverlapped = 0x40000000;
+    // FILE_FLAG_FIRST_PIPE_INSTANCE shares the WRITE_OWNER bit (0x00080000).
+    // Keep it in dwOpenMode so the server handle can correct the owner below.
     private const uint FileFlagFirstPipeInstance = 0x00080000;
     private const uint PipeAccessDuplex = 3;
 
@@ -55,8 +58,24 @@ public static class ChildSessionPipeSecurity
                 handle.Dispose();
                 throw new Win32Exception(error);
             }
-            try { return new NamedPipeServerStream(PipeDirection.InOut, true, false, handle); }
+            NamedPipeServerStream server;
+            try { server = new NamedPipeServerStream(PipeDirection.InOut, true, false, handle); }
             catch { handle.Dispose(); throw; }
+
+            try
+            {
+                // An elevated token may default to Administrators, but CurrentUserOnly checks the user SID.
+                var sid = WtsChildSessionService.CurrentUser;
+                var currentOwner = server.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+                if (currentOwner != sid)
+                {
+                    var ownerSecurity = new PipeSecurity();
+                    ownerSecurity.SetOwner(sid);
+                    server.SetAccessControl(ownerSecurity);
+                }
+                return server;
+            }
+            catch { server.Dispose(); throw; }
         }
         finally { pinned.Free(); }
     }
