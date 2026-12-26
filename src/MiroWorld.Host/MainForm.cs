@@ -165,6 +165,9 @@ internal sealed partial class MainForm : Form
         catch (Exception ex) when (IsOperational(ex)) { return null; }
     }
 
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int SetWindowTheme(IntPtr hwnd, string? subAppName, string? subIdList);
+
     private TableLayoutPanel CreateConsoleLayout()
     {
         var toolbar = new FlowLayoutPanel
@@ -195,6 +198,7 @@ internal sealed partial class MainForm : Form
             AutoSize = true, Dock = DockStyle.Fill, BackColor = MaterialTheme.Surface,
             Margin = new Padding(0, 6, 0, 6)
         };
+        diagnosticBar.Visible = UiVisibility.ShowDebugControls(IsDebugBuild);
         diagnosticBar.Controls.AddRange([diagnostics, copyCuaToken]);
         diagnosticBar.SizeChanged += (_, _) => diagnostics.MaximumSize = new Size(
             Math.Max(1, diagnosticBar.ClientSize.Width - diagnostics.Margin.Horizontal), 0);
@@ -203,25 +207,43 @@ internal sealed partial class MainForm : Form
         log.ForeColor = MaterialTheme.OnSurfaceVariant;
         log.Font = logFont;
         log.BorderStyle = BorderStyle.None;
+        log.HandleCreated += (_, _) =>
+        {
+            try { _ = SetWindowTheme(log.Handle, "DarkMode_Explorer", null); }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { }
+        };
         var logCard = new MaterialCard
         {
             Dock = DockStyle.Fill, CardFillColor = MaterialTheme.SurfaceContainerLow,
             Padding = new Padding(16, 10, 16, 12), Margin = Padding.Empty
         };
-        logCard.Controls.Add(log);
-        logCard.Controls.Add(new Label
+        var logLayout = new TableLayoutPanel
         {
-            Text = "运行日志", Dock = DockStyle.Top, Height = 24, Font = logHeaderFont,
-            ForeColor = MaterialTheme.OnSurfaceVariant
-        });
+            Dock = DockStyle.Fill, BackColor = MaterialTheme.SurfaceContainerLow,
+            ColumnCount = 1, RowCount = 2
+        };
+        logLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        logLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        logLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        logLayout.Controls.Add(new Label
+        {
+            Text = "运行日志", AutoSize = true, Margin = new Padding(0, 0, 0, 6),
+            Font = logHeaderFont, ForeColor = MaterialTheme.OnSurfaceVariant
+        }, 0, 0);
+        log.Margin = Padding.Empty;
+        logLayout.Controls.Add(log, 0, 1);
+        logCard.Controls.Add(logLayout);
 
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 144));
+        var logRow = new RowStyle(SizeType.Absolute, LogicalToDeviceUnits(150));
+        layout.RowStyles.Add(logRow);
+        HandleCreated += (_, _) => logRow.Height = LogicalToDeviceUnits(150);
+        DpiChanged += (_, _) => logRow.Height = LogicalToDeviceUnits(150);
         layout.Controls.Add(CreateTopAppBar(), 0, 0);
         layout.Controls.Add(actionCard, 0, 1);
         layout.Controls.Add(viewportCard, 0, 2);
@@ -234,18 +256,27 @@ internal sealed partial class MainForm : Form
     {
         var bar = new TableLayoutPanel
         {
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1,
             BackColor = MaterialTheme.Surface, Margin = Padding.Empty
         };
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        bar.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        bar.Controls.Add(new PictureBox
+        bar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var icon = new PictureBox
         {
-            Image = brandImage, Size = new Size(40, 40), SizeMode = PictureBoxSizeMode.Zoom,
-            Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 12, 0), TabStop = false
-        }, 0, 0);
+            Image = brandImage, SizeMode = PictureBoxSizeMode.Zoom, Anchor = AnchorStyles.Left, TabStop = false
+        };
+        void ScaleIcon()
+        {
+            icon.Size = LogicalToDeviceUnits(new Size(44, 44));
+            icon.Margin = new Padding(0, 0, LogicalToDeviceUnits(12), 0);
+        }
+        ScaleIcon();
+        HandleCreated += (_, _) => ScaleIcon();
+        DpiChanged += (_, _) => ScaleIcon();
+        bar.Controls.Add(icon, 0, 0);
         var titleBlock = new FlowLayoutPanel
         {
             AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.TopDown,

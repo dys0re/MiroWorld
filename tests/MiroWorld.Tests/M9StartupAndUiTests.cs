@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.IO;
+using System.Windows.Forms;
 using MiroWorld.Host;
 using HandshakeTimeout = MiroWorld.Host.MainForm.AgentHandshakeTimeoutException;
 
@@ -34,9 +35,33 @@ public sealed class M9StartupAndUiTests
             chip.DrawToBitmap(chipImage, new Rectangle(Point.Empty, chip.Size));
         }
         Assert.Equal(MaterialTheme.Surface.ToArgb(), buttonImage.GetPixel(0, 0).ToArgb());
-        Assert.Equal(MaterialTheme.Primary.ToArgb(), buttonImage.GetPixel(16, 20).ToArgb());
+        Assert.Equal(MaterialTheme.Primary.ToArgb(), buttonImage.GetPixel((int)Math.Round(16 * button.DeviceDpi / 96f), button.Height / 2).ToArgb());
         Assert.Equal(MaterialTheme.Surface.ToArgb(), chipImage.GetPixel(0, 0).ToArgb());
-        Assert.Equal(MaterialTheme.StatusOnline.ToArgb(), chipImage.GetPixel(17, 15).ToArgb());
+        Assert.Equal(MaterialTheme.StatusOnline.ToArgb(), chipImage.GetPixel((int)Math.Round(18 * chip.DeviceDpi / 96f), chip.Height / 2).ToArgb());
+    }
+
+    [Fact]
+    public void StartupOverlayPaintsOffscreenAndMaterialControlsLeaveRoomForText()
+    {
+        using var overlay = new StartupOverlayForm();
+        _ = overlay.Handle;
+        using var image = new Bitmap(overlay.ClientSize.Width, overlay.ClientSize.Height);
+        overlay.DrawToBitmap(image, overlay.ClientRectangle);
+        var scale = overlay.DeviceDpi / 96f;
+        var trackY = image.Height - (int)Math.Round(16 * scale) + (int)Math.Round(4 * scale) / 2;
+        Assert.Equal(MaterialTheme.SurfaceContainerHighest.ToArgb(), image.GetPixel(image.Width / 2, trackY).ToArgb());
+
+        // An undersized client has no room for a progress track, but should still paint safely.
+        overlay.ClientSize = new Size(8, 8);
+        overlay.DrawToBitmap(image, overlay.ClientRectangle);
+
+        using var button = new MaterialButton { Text = "连接工作区" };
+        using var chip = new MaterialStatusChip { Text = "工作区已连接" };
+        const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+        var buttonText = TextRenderer.MeasureText(button.Text, button.Font, Size.Empty, flags);
+        var chipText = TextRenderer.MeasureText(chip.Text, chip.Font, Size.Empty, flags);
+        Assert.True(button.GetPreferredSize(Size.Empty).Height >= buttonText.Height + 2 * (int)Math.Round(10 * button.DeviceDpi / 96f));
+        Assert.True(chip.GetPreferredSize(Size.Empty).Height >= chipText.Height + 2 * (int)Math.Round(7 * chip.DeviceDpi / 96f));
     }
 
     [Fact]
