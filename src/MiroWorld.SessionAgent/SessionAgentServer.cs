@@ -13,7 +13,6 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
     private readonly HandshakeResult identity = new(Environment.ProcessId, WtsChildSessionService.CurrentSessionId,
         WtsChildSessionService.CurrentUser.Value, typeof(SessionAgentServer).Assembly.GetName().Version!.ToString());
     private readonly Func<IReadOnlyList<WindowInfo>> enumerate = listWindows ?? (() => new WindowEnumerator().ListWindows());
-    private readonly IWindowFrameCapture frameCapture = capture ?? new PrintWindowFrameCapture();
     private readonly IWindowInputInjector injector = inputInjector ?? new ChildWindowInputInjector(parentSessionId);
     private readonly IWindowIconProvider windowIcons = iconProvider ?? new WindowIconProvider();
     private byte[] screenshotScratch = [];
@@ -30,7 +29,6 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         finally
         {
             ReleaseAll();
-            if (capture is null) ((IDisposable)frameCapture).Dispose();
         }
     }
 
@@ -123,7 +121,9 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
             return WindowNotFound(request);
         try
         {
-            if (!frameCapture.TryCapture(window, SharedMemoryFrameChannel.MaxCapacityBytes, ref screenshotScratch, out var frame))
+            // Keep the native DCs on the thread handling this request.
+            using var requestCapture = capture is null ? new PrintWindowFrameCapture() : null;
+            if (!(capture ?? requestCapture!).TryCapture(window, SharedMemoryFrameChannel.MaxCapacityBytes, ref screenshotScratch, out var frame))
                 return RpcResponse.Reject(request.Id, "REJECTED: Could not capture the target window.");
             var png = WindowFramePng.Encode(frame, screenshotScratch);
             return RpcResponse.Ok(request.Id, new CaptureWindowPngResult(window.Hwnd, frame.Width, frame.Height, png,

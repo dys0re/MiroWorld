@@ -6,6 +6,7 @@ namespace MiroWorld.Windows;
 public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IDisposable
 {
     private const uint RenderFullContent = 2;
+    private const uint Blackness = 0x00000042;
 
     public bool TryCapture(WindowInfo window, int capacityBytes, ref byte[] scratch, out FrameInfo info)
     {
@@ -56,13 +57,14 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IDisposable
         var regions = NormalizeRegions([Relative(mainRect), .. overlays.Select(Relative)]);
         if (regions is null || !canvas.Ensure(frame.Width, frame.Height)) return false;
 
+        if (!PatBlt(canvas.Dc, 0, 0, frame.Width, frame.Height, Blackness)) return false;
+
         if (members.Count == 1 && members[0].Hwnd == hwnd)
         {
             if (!PrintWindow(hwnd, canvas.Dc, RenderFullContent)) return false;
         }
         else
         {
-            if (!PatBlt(canvas.Dc, 0, 0, frame.Width, frame.Height, 0x42)) return false; // BLACKNESS
             foreach (var member in members)
                 if (!Overlay(canvas.Dc, unionRect, member.Hwnd, member.Bounds, window.Pid)) return false;
         }
@@ -105,7 +107,9 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IDisposable
         if (!WindowEnumerator.IsWindowAlive(hwnd, pid) || !WindowEnumerator.TryGetVisibleBounds(hwnd, out var current) ||
             current.Left != rect.Left || current.Top != rect.Top || current.Right != rect.Right || current.Bottom != rect.Bottom)
             return false;
-        return overlay.Ensure(rect.Width, rect.Height) && PrintWindow(hwnd, overlay.Dc, RenderFullContent) &&
+        return overlay.Ensure(rect.Width, rect.Height) &&
+            PatBlt(overlay.Dc, 0, 0, rect.Width, rect.Height, Blackness) &&
+            PrintWindow(hwnd, overlay.Dc, RenderFullContent) &&
             WindowEnumerator.IsWindowAlive(hwnd, pid) &&
             BitBlt(canvas, rect.Left - unionRect.Left, rect.Top - unionRect.Top, rect.Width, rect.Height,
                 overlay.Dc, 0, 0, 0x00CC0020); // SRCCOPY
