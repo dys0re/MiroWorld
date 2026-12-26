@@ -12,63 +12,153 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IDisposable
     {
         if (!TryRender(window, capacityBytes, out info, out var length)) return false;
         if (scratch.Length < length) scratch = new byte[length];
-        Marshal.Copy(canvas.Pixels, scratch, 0, length);
+        Marshal.Copy(output.Pixels, scratch, 0, length);
         return true;
     }
 
     public unsafe bool TryCapture(WindowInfo window, int capacityBytes, FrameConsumer consume) =>
         TryRender(window, capacityBytes, out var info, out var length) &&
-        consume(info, new ReadOnlySpan<byte>((void*)canvas.Pixels, length));
+        consume(info, new ReadOnlySpan<byte>((void*)output.Pixels, length));
 
-    private readonly DibSurface canvas = new(), overlay = new();
-    private bool disposed;
+    private readonly DibSurface canvas = new();
+    private readonly Dictionary<nint, MemberSurface> surfaces = new();
+    private DibSurface output = null!;
+    private bool disposed, wasTranslating;
+
+    private sealed class MemberSurface(int pid) : IDisposable
+    {
+        public int Pid { get; } = pid;
+        public DibSurface Surface { get; } = new();
+        public WindowEnumerator.Rect LastBounds;
+        public bool HasContent;
+        public void Dispose() => Surface.Dispose();
+    }
 
     public void Dispose()
     {
         disposed = true;
-        overlay.Dispose();
+        foreach (var entry in surfaces.Values) entry.Dispose();
+        surfaces.Clear();
         canvas.Dispose();
     }
+
+    private void Evict(nint hwnd)
+    {
+        if (surfaces.Remove(hwnd, out var entry)) entry.Dispose();
+    }
+
+    internal static bool IsCaptureSizeCompatible(WindowEnumerator.Rect snapshot, WindowEnumerator.Rect current) =>
+        snapshot.Width == current.Width && snapshot.Height == current.Height && current.Width > 0 && current.Height > 0;
 
     private bool TryRender(WindowInfo window, int capacityBytes, out FrameInfo info, out int length)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
+        try
+        {
+            return RenderFamily(window, capacityBytes, out info, out length);
+        }
+        finally
+        {
+            // Overflow DIBs are frame-local; retain the root and at most 31 other members.
+            const int cacheLimit = 32;
+            if (surfaces.Count > cacheLimit)
+                foreach (var member in surfaces.Keys.Where(h => h != (nint)window.Hwnd).Skip(cacheLimit - 1).ToArray())
+                    Evict(member);
+        }
+    }
+
+    private bool RenderFamily(WindowInfo window, int capacityBytes, out FrameInfo info, out int length)
+    {
         info = default;
         length = 0;
         var hwnd = (nint)window.Hwnd;
-        if (!WindowEnumerator.IsWindowAlive(hwnd, window.Pid) || !WindowEnumerator.TryGetVisibleBounds(hwnd, out var mainRect))
-            return false;
-        var members = new List<(nint Hwnd, WindowEnumerator.Rect Bounds)>();
         var family = WindowFamilyResolver.Resolve(hwnd, window.Pid, out var active);
+        foreach (var (member, entry) in surfaces)
+            if (!family.Contains(member) || entry.Pid != window.Pid || !WindowEnumerator.IsWindowAlive(member, window.Pid))
+                Evict(member);
+        if (!family.Contains(hwnd)) return false;
+
+        var members = new List<(nint Hwnd, WindowEnumerator.Rect Bounds)>(family.Count);
+        bool Sample(nint member, out WindowEnumerator.Rect bounds)
+        {
+            bounds = default;
+            if (WindowEnumerator.IsWindowAlive(member, window.Pid) && WindowEnumerator.TryGetVisibleBounds(member, out bounds))
+                return true;
+            Evict(member);
+            return false;
+        }
+
+        var isTranslating = WindowFamilyResolver.TryGetFamilyMovingWindow(hwnd, window.Pid, family, out _);
         foreach (var member in family)
         {
-            if (member == hwnd)
-                members.Add((member, mainRect));
-            else if (WindowEnumerator.IsWindowAlive(member, window.Pid) && WindowEnumerator.TryGetVisibleBounds(member, out var bounds))
-                members.Add((member, bounds));
+            if (!Sample(member, out var bounds)) return false;
+            members.Add((member, bounds));
+            if (!surfaces.TryGetValue(member, out var entry))
+                surfaces.Add(member, new MemberSurface(window.Pid));
+            else if (entry.HasContent && IsCaptureSizeCompatible(entry.LastBounds, bounds) &&
+                (entry.LastBounds.Left != bounds.Left || entry.LastBounds.Top != bounds.Top))
+                isTranslating = true;
         }
-        if (!members.Exists(member => member.Hwnd == hwnd) ||
-            !TryGetFrameLayout(mainRect, members.Select(member => member.Bounds), capacityBytes, out var unionRect, out var frame) ||
-            !frame.TryGetByteCount(capacityBytes, out length))
-            return false;
+
+        var refresh = wasTranslating && !isTranslating;
+        wasTranslating = isTranslating;
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            if (!TryGetFrameLayout(members[0].Bounds, members.Select(m => m.Bounds), capacityBytes, out _, out _))
+                return false;
+            foreach (var (member, bounds) in members)
+            {
+                var entry = surfaces[member];
+                if (!refresh && (isTranslating || attempt != 0) && entry.HasContent &&
+                    IsCaptureSizeCompatible(entry.LastBounds, bounds)) continue;
+
+                entry.HasContent = false;
+                var surface = entry.Surface;
+                if (!surface.Ensure(bounds.Width, bounds.Height) ||
+                    !PatBlt(surface.Dc, 0, 0, bounds.Width, bounds.Height, Blackness)) return false;
+                var printed = PrintWindow(member, surface.Dc, RenderFullContent);
+                if (!Sample(member, out var current) || !printed) return false;
+                entry.HasContent = IsCaptureSizeCompatible(bounds, current);
+                entry.LastBounds = bounds;
+            }
+
+            var resized = false;
+            for (var i = 0; i < members.Count; i++)
+            {
+                var member = members[i].Hwnd;
+                if (!Sample(member, out var current)) return false;
+                var entry = surfaces[member];
+                entry.HasContent &= IsCaptureSizeCompatible(entry.LastBounds, current);
+                resized |= !entry.HasContent;
+                entry.LastBounds = current;
+                members[i] = (member, current);
+            }
+            if (!resized) break;
+            if (attempt != 0) return false;
+            refresh = false;
+        }
+
+        var mainRect = surfaces[hwnd].LastBounds;
+        if (!TryGetFrameLayout(mainRect, members.Select(m => m.Bounds), capacityBytes, out var unionRect, out var frame) ||
+            !frame.TryGetByteCount(capacityBytes, out length)) return false;
         RegionRect Relative(WindowEnumerator.Rect rect) => new(rect.Left - unionRect.Left, rect.Top - unionRect.Top,
             rect.Width, rect.Height);
-        var overlays = members.Where(member => member.Hwnd != hwnd).Select(member => member.Bounds).ToArray();
+        var overlays = members.Where(m => m.Hwnd != hwnd).Select(m => m.Bounds).ToArray();
         var regions = NormalizeRegions([Relative(mainRect), .. overlays.Select(Relative)]);
-        if (regions is null || !canvas.Ensure(frame.Width, frame.Height)) return false;
+        if (regions is null) return false;
 
-        if (!PatBlt(canvas.Dc, 0, 0, frame.Width, frame.Height, Blackness)) return false;
-
-        if (members.Count == 1 && members[0].Hwnd == hwnd)
+        // The sole member's DIB doubles as the output and stays cached for the first drag frame.
+        output = surfaces[hwnd].Surface;
+        if (members.Count > 1 || isTranslating)
         {
-            if (!PrintWindow(hwnd, canvas.Dc, RenderFullContent)) return false;
+            output = canvas;
+            if (!canvas.Ensure(frame.Width, frame.Height) || !PatBlt(canvas.Dc, 0, 0, frame.Width, frame.Height, Blackness))
+                return false;
+            foreach (var (member, bounds) in members)
+                if (!BitBlt(canvas.Dc, bounds.Left - unionRect.Left, bounds.Top - unionRect.Top, bounds.Width, bounds.Height,
+                    surfaces[member].Surface.Dc, 0, 0, 0x00CC0020)) return false; // SRCCOPY
         }
-        else
-        {
-            foreach (var member in members)
-                if (!Overlay(canvas.Dc, unionRect, member.Hwnd, member.Bounds, window.Pid)) return false;
-        }
-        if (!GdiFlush() || !WindowEnumerator.IsWindowAlive(hwnd, window.Pid)) return false;
+        if (!GdiFlush()) return false;
         info = frame with { Regions = regions, Caption = WindowCaptionResolver.Resolve(hwnd, window.Pid, mainRect, active, overlays) };
         return true;
     }
@@ -100,19 +190,6 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IDisposable
         frame = new FrameInfo((int)width, (int)height, (int)width * 4, DateTime.UtcNow.Ticks,
             mainRect.Left - unionRect.Left, mainRect.Top - unionRect.Top);
         return frame.TryGetByteCount(capacity, out _);
-    }
-
-    private bool Overlay(nint canvas, WindowEnumerator.Rect unionRect, nint hwnd, WindowEnumerator.Rect rect, int pid)
-    {
-        if (!WindowEnumerator.IsWindowAlive(hwnd, pid) || !WindowEnumerator.TryGetVisibleBounds(hwnd, out var current) ||
-            current.Left != rect.Left || current.Top != rect.Top || current.Right != rect.Right || current.Bottom != rect.Bottom)
-            return false;
-        return overlay.Ensure(rect.Width, rect.Height) &&
-            PatBlt(overlay.Dc, 0, 0, rect.Width, rect.Height, Blackness) &&
-            PrintWindow(hwnd, overlay.Dc, RenderFullContent) &&
-            WindowEnumerator.IsWindowAlive(hwnd, pid) &&
-            BitBlt(canvas, rect.Left - unionRect.Left, rect.Top - unionRect.Top, rect.Width, rect.Height,
-                overlay.Dc, 0, 0, 0x00CC0020); // SRCCOPY
     }
 
     private sealed class DibSurface : IDisposable

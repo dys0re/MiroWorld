@@ -465,7 +465,7 @@ internal sealed class ProjectedWindowForm : Form
         {
             UpdateFrame(frame);
             if (inSizeMove || WindowState != FormWindowState.Normal || pendingResize != 0)
-                ApplyFrameRegion();
+                ApplyFrameRegion(redraw: !updated);
         }
         if (bitmap is null || inSizeMove || WindowState != FormWindowState.Normal)
             return;
@@ -479,11 +479,11 @@ internal sealed class ProjectedWindowForm : Form
             var origin = Reanchor(Location, appliedAnchor, frameAnchor);
             if (SetWindowPos(Handle, 0, origin.X, origin.Y, bitmap.Width, bitmap.Height, 0x0004 | 0x0010 | 0x0200))
                 appliedAnchor = frameAnchor;
-            ApplyFrameRegion();
+            ApplyFrameRegion(redraw: !updated);
         }
         else if (updated || appliedRegions is null)
         {
-            ApplyFrameRegion();
+            ApplyFrameRegion(redraw: !updated);
         }
     }
 
@@ -544,7 +544,7 @@ internal sealed class ProjectedWindowForm : Form
         ApplyFrameRegion();
     }
 
-    private void ApplyFrameRegion()
+    private void ApplyFrameRegion(bool redraw = true)
     {
         if (applyingRegion || disposed || !IsHandleCreated || bitmap is null || ClientSize.Width <= 0 || ClientSize.Height <= 0)
             return;
@@ -556,12 +556,12 @@ internal sealed class ProjectedWindowForm : Form
         {
             if (IsFullRectangular(size, regions))
             {
-                if (customRegion && SetWindowRgn(Handle, 0, true) == 0) return;
+                if (customRegion && SetWindowRgn(Handle, 0, redraw) == 0) return;
                 customRegion = false;
             }
             else
             {
-                if (!InstallRegion(regions)) return;
+                if (!InstallRegion(regions, redraw)) return;
                 customRegion = true;
             }
             appliedSize = size;
@@ -570,7 +570,7 @@ internal sealed class ProjectedWindowForm : Form
         finally { applyingRegion = false; }
     }
 
-    private bool InstallRegion(Rectangle[] regions)
+    private bool InstallRegion(Rectangle[] regions, bool redraw)
     {
         var combined = CreateRectRgn(0, 0, 0, 0);
         if (combined == 0) return false;
@@ -583,7 +583,7 @@ internal sealed class ProjectedWindowForm : Form
                 try { if (CombineRgn(combined, combined, member, 2) == 0) return false; } // RGN_OR
                 finally { DeleteObject(member); }
             }
-            if (SetWindowRgn(Handle, combined, true) == 0) return false;
+            if (SetWindowRgn(Handle, combined, redraw) == 0) return false;
             combined = 0; // Windows owns the region now.
             return true;
         }

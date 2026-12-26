@@ -12,6 +12,7 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
 {
     private readonly HandshakeResult identity = new(Environment.ProcessId, WtsChildSessionService.CurrentSessionId,
         WtsChildSessionService.CurrentUser.Value, typeof(SessionAgentServer).Assembly.GetName().Version!.ToString());
+    private readonly bool hasWindowOverride = listWindows is not null;
     private readonly Func<IReadOnlyList<WindowInfo>> enumerate = listWindows ?? (() => new WindowEnumerator().ListWindows());
     private readonly IWindowInputInjector injector = inputInjector ?? new ChildWindowInputInjector(parentSessionId);
     private readonly IWindowIconProvider windowIcons = iconProvider ?? new WindowIconProvider();
@@ -77,10 +78,22 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         ? ReconcileLiveWindows().FirstOrDefault(window => window.Hwnd == hwnd && (request.TargetPid is null || request.TargetPid == window.Pid))
         : null;
 
+    private WindowInfo? FindInputWindow(RpcRequest request)
+    {
+        if (request.Hwnd is > 0 and var hwnd && request.TargetPid is > 0 and var targetPid &&
+            projections.TryGetValue(hwnd, out var projection))
+        {
+            if (projection.Window.Pid != targetPid) return null;
+            if (!hasWindowOverride)
+                return WindowEnumerator.IsWindowVisibleWithBounds((nint)hwnd, targetPid) ? projection.Window : null;
+        }
+        return FindWindow(request);
+    }
+
     // The pipe dispatch loop is serial: no lease transition can interleave with the native call.
     private RpcResponse SendWindowInput(RpcRequest request)
     {
-        if (FindWindow(request) is not { } window)
+        if (FindInputWindow(request) is not { } window)
             return WindowNotFound(request);
         if (request.Input is not { } input || !input.IsValid())
             return RpcResponse.Reject(request.Id, "INVALID: A valid input event is required.");

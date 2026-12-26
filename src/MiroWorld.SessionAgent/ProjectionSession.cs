@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using MiroWorld.Core;
 using MiroWorld.Windows;
 
@@ -19,6 +19,12 @@ internal sealed class ProjectionSession : IDisposable
         Result = new StartProjectionResult(window.Hwnd, transport.ChannelPath, transport.CapacityBytes);
         var worker = new Thread(() => Run(capture)) { IsBackground = true };
         worker.Start();
+    }
+
+    internal static int CaptureInterval(FrameWriteResult result, ref int unchanged)
+    {
+        unchanged = result == FrameWriteResult.Unchanged ? Math.Min(unchanged + 1, 10) : 0;
+        return unchanged >= 10 ? 67 : 16;
     }
 
     private void Run(IWindowFrameCapture? injected)
@@ -42,8 +48,7 @@ internal sealed class ProjectionSession : IDisposable
                 var start = Stopwatch.GetTimestamp();
                 result = FrameWriteResult.Failed;
                 capture.TryCapture(Window, Result.CapacityBytes, consume);
-                unchanged = result == FrameWriteResult.Unchanged ? Math.Min(unchanged + 1, 5) : 0;
-                var interval = unchanged >= 5 ? 67 : 33;
+                var interval = CaptureInterval(result, ref unchanged);
                 var delay = Math.Max(0, interval - (int)Stopwatch.GetElapsedTime(start).TotalMilliseconds);
                 if (token.WaitHandle.WaitOne(delay)) break;
             }
