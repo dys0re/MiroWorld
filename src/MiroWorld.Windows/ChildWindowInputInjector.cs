@@ -51,8 +51,9 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
                     return Fail("The target point is not on the visible target window.", out error);
                 var point = new Point { X = (int)x, Y = (int)y };
                 var hit = WindowFromPoint(point);
-                if (hit == 0 || !WindowEnumerator.IsSameProcess(hit, window.Pid) ||
-                    !WindowFamilyResolver.IsLiveFamilyMember(hwnd, window.Pid, GetAncestor(hit, 2)))
+                if ((hit == 0 || !WindowEnumerator.IsSameProcess(hit, window.Pid) ||
+                    !WindowFamilyResolver.IsLiveFamilyMember(hwnd, window.Pid, GetAncestor(hit, 2))) &&
+                    !AllowsOffWindowPointer(input.Kind, WindowFamilyResolver.HasLiveFamilyCaptureOrMoveSize(hwnd, window.Pid)))
                     return Fail("The target point is not on the visible target window.", out error);
                 if (!SetCursorPos(point.X, point.Y))
                     return Fail($"SetCursorPos failed (Win32 {Marshal.GetLastWin32Error()}).", out error);
@@ -153,6 +154,9 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
 
     internal static bool CanInitiateActivation(InputEventKind kind) =>
         kind is InputEventKind.MouseDown or InputEventKind.Click or InputEventKind.DoubleClick;
+
+    internal static bool AllowsOffWindowPointer(InputEventKind kind, bool hasLiveFamilyCaptureOrMoveSize) =>
+        (kind is InputEventKind.MouseMove or InputEventKind.MouseUp) && hasLiveFamilyCaptureOrMoveSize;
 
     private static bool Fail(string message, out string error) { error = message; return false; }
     internal static int ResolveCoordinate(int? pixel, double? norm, int length) => pixel is { } p

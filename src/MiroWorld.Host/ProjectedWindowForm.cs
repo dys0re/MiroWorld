@@ -412,12 +412,22 @@ internal sealed class ProjectedWindowForm : Form
         }
         var (nx, ny) = NormalizePoint(e.Location, ClientSize);
         // Also send exact pixels because the existing M3 normalized-only input uses length - 1.
-        var point = ToMainWindowPoint(e.Location, rect.Size, bitmap.Size, frameAnchor);
+        var dragging = kind == InputEventKind.MouseUp || (kind == InputEventKind.MouseMove && heldButtons.Count > 0);
+        var point = ToMainWindowPoint(e.Location, rect.Size, bitmap.Size, frameAnchor, clamp: !dragging);
         InputEvent?.Invoke(new(kind, OwnerRole.Human, nx, ny, point.X, point.Y, button, WheelDelta: e.Delta));
     }
 
-    internal static Point ToMainWindowPoint(Point point, Size client, Size frame, Point anchor)
+    internal static Point ToMainWindowPoint(Point point, Size client, Size frame, Point anchor, bool clamp = true)
     {
+        if (!clamp)
+        {
+            if (client == frame)
+                return new Point(point.X - anchor.X, point.Y - anchor.Y);
+            return new Point(
+                (int)Math.Round(point.X * (double)frame.Width / Math.Max(1, client.Width)) - anchor.X,
+                (int)Math.Round(point.Y * (double)frame.Height / Math.Max(1, client.Height)) - anchor.Y);
+        }
+
         var (nx, ny) = NormalizePoint(point, client);
         var x = Math.Clamp(client.Width == frame.Width ? point.X : (int)(nx * frame.Width), 0, frame.Width - 1);
         var y = Math.Clamp(client.Height == frame.Height ? point.Y : (int)(ny * frame.Height), 0, frame.Height - 1);
@@ -479,7 +489,7 @@ internal sealed class ProjectedWindowForm : Form
             var origin = Reanchor(Location, appliedAnchor, frameAnchor);
             if (SetWindowPos(Handle, 0, origin.X, origin.Y, bitmap.Width, bitmap.Height, 0x0004 | 0x0010 | 0x0200))
                 appliedAnchor = frameAnchor;
-            ApplyFrameRegion(redraw: !updated);
+            ApplyFrameRegion(redraw: true);
         }
         else if (updated || appliedRegions is null)
         {
