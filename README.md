@@ -59,7 +59,11 @@
 
 前往 [Releases](https://github.com/dys0re/MiroWorld/releases/latest) 下载并运行 **`MiroWorld-win-Setup.exe`**（或解压便携版 `MiroWorld-win-Portable.zip`）。
 
-> **系统要求**：Windows 10 / 11 Pro / Education / Enterprise (x64)，需启用一次 Windows Child Sessions（首次运行在界面点击「启用工作区 (UAC)」即可）。
+> [!IMPORTANT]
+> **系统要求与前置条件**：
+> - **系统版本**：仅支持 **Windows 10 / 11 Pro / Education / Enterprise (x64)**（**不支持 Windows Home 家庭版**，因系统不包含完整的 Remote Desktop Services / Child Sessions 组件）。
+> - **开启远程桌面 (RDP)**：使用前需在 Windows 中开启远程桌面（`设置 → 系统 → 远程桌面 → 开启远程桌面`）。
+> - **启用 Child Sessions**：首次运行 MiroWorld 时，在界面点击一次「启用工作区 (UAC)」即可。
 
 ### 2. 把应用交给 Agent
 
