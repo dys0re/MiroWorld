@@ -253,27 +253,95 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         return true;
     }
 
-    private static RpcResponse LaunchTarget(RpcRequest request)
+    private RpcResponse LaunchTarget(RpcRequest request)
     {
-        if (!TryValidateLaunchTarget(request.TargetPath, out var path, out var error))
+        if (!TryValidateLaunchTarget(request.TargetPath, out var launchPath, out var error))
             return RpcResponse.Reject(request.Id, error);
         try
         {
-            var start = new ProcessStartInfo(path)
+            var arguments = request.TargetArguments;
+            var workingDirectory = request.WorkingDirectory;
+            if (ShellLinkResolver.TryResolve(launchPath, out var link) &&
+                TryValidateLaunchTarget(link.TargetPath, out var resolvedTarget, out _))
             {
-                UseShellExecute = true,
-                WorkingDirectory = Directory.Exists(request.WorkingDirectory) ? request.WorkingDirectory :
-                    Path.GetDirectoryName(path) ?? Environment.SystemDirectory
+                launchPath = resolvedTarget;
+                if (string.IsNullOrEmpty(arguments))
+                    arguments = link.Arguments;
+                if (string.IsNullOrEmpty(workingDirectory))
+                    workingDirectory = link.WorkingDirectory;
+            }
+
+            var profilesRootDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "MiroWorld", "AgentProfiles");
+            var (launchArguments, usedIsolatedProfile) = ApplyCrossSessionProfileIsolation(
+                launchPath, arguments, profilesRootDir, IsRunningInOtherSession);
+            if (usedIsolatedProfile)
+                Directory.CreateDirectory(GetIsolatedProfileDirectory(profilesRootDir, Path.GetFileNameWithoutExtension(launchPath)));
+
+            var start = new ProcessStartInfo(launchPath)
+            {
+                UseShellExecute = !usedIsolatedProfile,
+                Arguments = launchArguments,
+                WorkingDirectory = Directory.Exists(workingDirectory) ? workingDirectory :
+                    Path.GetDirectoryName(launchPath) ?? Environment.SystemDirectory
             };
-            if (!string.IsNullOrWhiteSpace(request.TargetArguments))
-                start.Arguments = request.TargetArguments;
             using var process = Process.Start(start);
-            return RpcResponse.Ok(request.Id, new LaunchTargetResult(process?.Id, path));
+            return RpcResponse.Ok(request.Id, new LaunchTargetResult(process?.Id, launchPath, usedIsolatedProfile));
         }
-        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or IOException or UnauthorizedAccessException)
         {
             return RpcResponse.Reject(request.Id, $"Target did not open: {ex.Message}");
         }
+    }
+
+    internal static (string Arguments, bool UsedIsolatedProfile) ApplyCrossSessionProfileIsolation(
+        string executablePath, string? existingArguments, string profilesRootDir, Func<string, bool> isRunningInOtherSession)
+    {
+        var procName = Path.GetFileNameWithoutExtension(executablePath).ToLowerInvariant();
+        if (executablePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+            procName is ("msedge" or "chrome" or "brave" or "vivaldi" or "opera" or "code") &&
+            existingArguments?.Contains("--user-data-dir", StringComparison.OrdinalIgnoreCase) != true &&
+            isRunningInOtherSession(procName))
+        {
+            var profileDir = GetIsolatedProfileDirectory(profilesRootDir, procName);
+            return ($"--user-data-dir=\"{profileDir}\" --no-first-run {existingArguments}".Trim(), true);
+        }
+
+        return (existingArguments ?? string.Empty, false);
+    }
+
+    private static string GetIsolatedProfileDirectory(string profilesRootDir, string procName) =>
+        Path.Combine(profilesRootDir, procName.ToLowerInvariant());
+
+    private bool IsRunningInOtherSession(string procName)
+    {
+        Process[] processes = [];
+        try
+        {
+            processes = Process.GetProcessesByName(procName);
+            foreach (var process in processes)
+            {
+                try
+                {
+                    if (process.SessionId != identity.SessionId)
+                        return true;
+                }
+                catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+                {
+                    // A process may have exited since enumeration; keep checking the others.
+                }
+            }
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        {
+            return false;
+        }
+        finally
+        {
+            foreach (var process in processes)
+                process.Dispose();
+        }
+        return false;
     }
 
     private static RpcResponse Launch(RpcRequest request)
