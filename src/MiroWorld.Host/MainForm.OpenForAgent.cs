@@ -151,84 +151,177 @@ internal sealed partial class MainForm
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (OperationCanceledException) { ReportOpenStatus("Agent 工作区请求已取消或超时。", ToolTipIcon.Error); }
+        catch (OperationCanceledException) { ReportOpenStatus("Agent 工作区请求已取消或超时。如需重置工作区，请手动选择 Reset。", ToolTipIcon.Error); }
         catch (Exception ex) when (IsOperational(ex) || ex is TimeoutException)
         {
             ReportOpenStatus($"无法为 Agent 打开文件：{ex.Message}", ToolTipIcon.Error);
         }
     }
 
-    private Task<NamedPipeRpcConnection> EnsureLaunchConnectionAsync(StartupOverlayForm overlay, CancellationToken token) =>
-        ConnectWithAutoResetAsync<NamedPipeRpcConnection>(
-            ct => TryLaunchConnectionAsync(overlay, ct),
-            async ct =>
-            {
-                if (updating)
-                    throw new InvalidOperationException("MiroWorld 正在更新，无法重置工作区。");
-                await ResetChildSessionAsync(ct);
-            },
-            message =>
-            {
-                overlay.UpdateStatus(message);
-                Log(message);
-            }, token);
+    private async Task<NamedPipeRpcConnection> EnsureLaunchConnectionAsync(StartupOverlayForm overlay, CancellationToken token)
+    {
+        if (workspace.IsConnected && !disconnecting && agentConnection is { } verified)
+            return verified;
 
-    private async Task<NamedPipeRpcConnection?> TryLaunchConnectionAsync(StartupOverlayForm overlay, CancellationToken token)
+        try
+        {
+            return await ConnectWithAutoResetAsync<NamedPipeRpcConnection>(
+                () => wts.GetChildSessionId(),
+                (noExistingChild, ct) => TryLaunchConnectionAsync(overlay, noExistingChild, ct),
+                (sessionId, ct) =>
+                {
+                    if (updating)
+                        throw new InvalidOperationException("MiroWorld 正在更新，无法重置工作区。");
+                    return ResetChildSessionAsync(ct, sessionId);
+                },
+                message =>
+                {
+                    overlay.UpdateStatus(message);
+                    Log(message);
+                }, token);
+        }
+        catch (Exception ex) when (IsOperational(ex) || ex is TimeoutException)
+        {
+            throw new InvalidOperationException($"{ex.Message} 如需重置工作区，请手动选择 Reset。", ex);
+        }
+    }
+
+    private async Task<NamedPipeRpcConnection> TryLaunchConnectionAsync(StartupOverlayForm overlay,
+        bool noExistingChild, CancellationToken token)
     {
         if (updating)
             throw new InvalidOperationException("MiroWorld 正在更新，无法连接工作区。");
-        if (workspace.IsConnected && !disconnecting && agentConnection is { } verified)
-            return verified;
 
         overlay.UpdateStatus("正在启动 Agent 工作区...");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(35));
-        if (!workspace.IsConnected && workspace.State != WorkspaceState.Connecting)
-            ConnectSession(reconnecting: false);
-        while (workspace.State == WorkspaceState.Connecting)
-            await Task.Delay(100, deadline.Token);
-        if (!workspace.IsConnected || disconnecting)
-            throw new InvalidOperationException("无法连接 Windows 子会话。");
+        bool CanStartRdp() => !workspace.IsConnected && workspace.State != WorkspaceState.Connecting && !disconnecting;
 
-        overlay.UpdateStatus("正在连接 Agent...");
-        if (agentConnection is null && autoHandshake is { IsCompleted: false } pending)
-            await pending.WaitAsync(deadline.Token);
-        if (agentConnection is null && workspace.IsConnected && !disconnecting)
-            await HandshakeAsync(deadline.Token);
-        return workspace.IsConnected && !disconnecting ? agentConnection : null;
+        // Own the cold-start handshake: the background handshake logs and swallows identity
+        // failures, so its lack of a connection is not evidence of a pipe timeout.
+        var holdHandshakeGate = noExistingChild && CanStartRdp();
+        if (holdHandshakeGate)
+            await handshakeGate.WaitAsync(deadline.Token);
+        try
+        {
+            deadline.Token.ThrowIfCancellationRequested();
+            var coldStart = false;
+            if (CanStartRdp())
+            {
+                coldStart = holdHandshakeGate && wts.GetChildSessionId() is null;
+                ConnectSession(reconnecting: false);
+            }
+            while (workspace.State == WorkspaceState.Connecting)
+                await Task.Delay(100, deadline.Token);
+            deadline.Token.ThrowIfCancellationRequested();
+            if (!workspace.IsConnected || disconnecting)
+                throw new InvalidOperationException("无法连接 Windows 子会话。");
+
+            overlay.UpdateStatus("正在连接 Agent...");
+            if (coldStart && connection is { } active && childSession is int sessionId &&
+                sessionId > 0 && sessionId != parentSession)
+            {
+                await HandshakeFreshChildAsync(sessionId, active.Token, deadline.Token, token);
+            }
+            else if (holdHandshakeGate)
+            {
+                // No fresh child was identified. Probe without authorizing a reset.
+                await HandshakeCoreAsync(deadline.Token);
+            }
+            else
+            {
+                if (agentConnection is null && autoHandshake is { IsCompleted: false } pending)
+                    await pending.WaitAsync(deadline.Token);
+                if (agentConnection is null && workspace.IsConnected && !disconnecting)
+                    await HandshakeAsync(deadline.Token);
+            }
+
+            return workspace.IsConnected && !disconnecting && agentConnection is { } rpc
+                ? rpc : throw new InvalidOperationException("无法连接 Agent 工作区。");
+        }
+        finally
+        {
+            if (holdHandshakeGate)
+                handshakeGate.Release();
+        }
     }
 
-    internal static async Task<T> ConnectWithAutoResetAsync<T>(Func<CancellationToken, Task<T?>> tryConnect,
-        Func<CancellationToken, Task> resetChildSession, Action<string> reportStatus, CancellationToken token) where T : class
+    private async Task HandshakeFreshChildAsync(int sessionId, CancellationToken disconnected,
+        CancellationToken deadline, CancellationToken caller)
     {
-        Exception? lastFailure = null;
-        if (await AttemptAsync() is { } first)
-            return first;
+        using var handshake = CancellationTokenSource.CreateLinkedTokenSource(deadline, disconnected);
+        // Reuse the verified handshake implementation; identity, protocol and unrelated
+        // operational failures escape unchanged.
+        try
+        {
+            while (true)
+            {
+                handshake.Token.ThrowIfCancellationRequested();
+                if (wts.GetChildSessionId() != sessionId)
+                    throw new InvalidOperationException("连接 Agent 时 Windows 子会话已更改。");
+                try
+                {
+                    await HandshakeCoreAsync(handshake.Token);
+                    return;
+                }
+                catch (OperationCanceledException) when (!handshake.IsCancellationRequested && agentConnection is null) { }
+                catch (EndOfStreamException) when (agentConnection is null) { }
+                await Task.Delay(100, handshake.Token);
+            }
+        }
+        catch (OperationCanceledException ex) when (deadline.IsCancellationRequested && !caller.IsCancellationRequested &&
+            !disconnected.IsCancellationRequested && workspace.IsConnected && !disconnecting && agentConnection is null)
+        {
+            throw new AgentHandshakeTimeoutException(sessionId, ex);
+        }
+    }
 
+    internal sealed class AgentHandshakeTimeoutException(int sessionId, Exception? innerException = null)
+        : TimeoutException("等待 Agent 握手超时。", innerException)
+    {
+        internal int SessionId { get; } = sessionId;
+    }
+
+    internal static async Task<T> ConnectWithAutoResetAsync<T>(Func<int?> getChildSessionId,
+        Func<bool, CancellationToken, Task<T>> tryConnect, Func<int, CancellationToken, Task<bool>> resetChildSession,
+        Action<string> reportStatus, CancellationToken token) where T : class
+    {
         token.ThrowIfCancellationRequested();
-        reportStatus("首次连接 Agent 未成功，正在自动重开子会话...");
-        await resetChildSession(token);
-        await Task.Delay(800, token);
-
-        return await AttemptAsync() ?? throw new InvalidOperationException(
-            "自动重置工作区后仍无法连接 Agent。请检查工作区状态后重试。", lastFailure);
-
-        async Task<T?> AttemptAsync()
+        var existingChildSessionId = getChildSessionId();
+        try
+        {
+            return await AttemptAsync(existingChildSessionId);
+        }
+        catch (AgentHandshakeTimeoutException ex) when (existingChildSessionId is null && ex.SessionId > 0)
         {
             token.ThrowIfCancellationRequested();
-            lastFailure = null;
-            try
-            {
-                var result = await tryConnect(token);
-                token.ThrowIfCancellationRequested();
-                return result;
-            }
-            catch (Exception ex) when (!token.IsCancellationRequested &&
-                (IsOperational(ex) || ex is TimeoutException or OperationCanceledException))
-            {
-                lastFailure = ex;
-                return null;
-            }
+            if (getChildSessionId() != ex.SessionId)
+                throw;
+
+            token.ThrowIfCancellationRequested();
+            reportStatus("首次连接 Agent 未成功，正在自动重开子会话...");
+            token.ThrowIfCancellationRequested();
+            if (!await resetChildSession(ex.SessionId, token))
+                throw;
+        }
+
+        await Task.Delay(800, token);
+        try
+        {
+            return await AttemptAsync(getChildSessionId());
+        }
+        catch (AgentHandshakeTimeoutException ex)
+        {
+            token.ThrowIfCancellationRequested();
+            throw new InvalidOperationException("自动重置工作区后仍无法连接 Agent。请检查工作区状态后重试。", ex);
+        }
+
+        async Task<T> AttemptAsync(int? existingSessionId)
+        {
+            token.ThrowIfCancellationRequested();
+            var result = await tryConnect(existingSessionId is null, token);
+            token.ThrowIfCancellationRequested();
+            return result;
         }
     }
 

@@ -566,11 +566,14 @@ internal sealed partial class MainForm
         UpdateUi();
     }
 
-    private async Task ResetChildSessionAsync(CancellationToken token)
+    private async Task<bool> ResetChildSessionAsync(CancellationToken token, int? expectedSessionId = null)
     {
         token.ThrowIfCancellationRequested();
         RefreshWts();
         var targetSession = childSession;
+        // Explicit Reset still targets the current session. Automatic Reset must never retarget.
+        if (expectedSessionId is int expected && (targetSession != expected || expected <= 0 || expected == parentSession))
+            return false;
 
         // Discard this ActiveX instance so a late disconnect event cannot affect the retry.
         var staleView = view;
@@ -586,12 +589,24 @@ internal sealed partial class MainForm
         if (targetSession is not > 0 || targetSession == parentSession)
         {
             Log("No active child session to log off.");
-            return;
+            return false;
         }
         Log($"Logging off child session {targetSession} so the next connection starts a fresh Agent...");
-        var loggedOff = await Task.Run(() => wts.LogoffChildSession(targetSession.Value), token);
+        var loggedOff = await Task.Run<bool?>(() =>
+        {
+            if (expectedSessionId is not null && wts.GetChildSessionId() != expectedSessionId)
+                return null;
+            token.ThrowIfCancellationRequested();
+            return wts.LogoffChildSession(targetSession.Value);
+        }, token);
         token.ThrowIfCancellationRequested();
         RefreshWts();
-        Log(loggedOff ? $"Child session {targetSession} logged off." : $"Child session {targetSession} was already gone.");
+        Log(loggedOff switch
+        {
+            true => $"Child session {targetSession} logged off.",
+            false => $"Child session {targetSession} was already gone.",
+            null => "Automatic reset skipped: the child session ID changed or disappeared before logoff."
+        });
+        return loggedOff == true;
     }
 }
