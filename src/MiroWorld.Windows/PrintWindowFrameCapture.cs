@@ -3,7 +3,7 @@ using MiroWorld.Core;
 
 namespace MiroWorld.Windows;
 
-public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IDisposable
+public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IProjectionFrameCapture, IDisposable
 {
     private const uint RenderFullContent = 2;
     private const uint Blackness = 0x00000042;
@@ -20,6 +20,15 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IDisposable
         TryRender(window, capacityBytes, out var info, out var length) &&
         consume(info, new ReadOnlySpan<byte>((void*)output.Pixels, length));
 
+    private ulong nextContentVersion = 1;
+
+    public FrameWriteResult TryCaptureProjection(WindowInfo window, int capacityBytes, ProjectionFrameConsumer consume)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        RenderFamily(window, capacityBytes, out _, out _, consume, out var result);
+        return result;
+    }
+
     private readonly DibSurface canvas = new();
     private readonly Dictionary<nint, MemberSurface> surfaces = new();
     private DibSurface output = null!;
@@ -31,6 +40,8 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IDisposable
         public DibSurface Surface { get; } = new();
         public WindowEnumerator.Rect LastBounds;
         public bool HasContent;
+        public ulong ContentVersion;
+        public byte[]? LastPixels;
         public void Dispose() => Surface.Dispose();
     }
 
@@ -55,7 +66,7 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IDisposable
         ObjectDisposedException.ThrowIf(disposed, this);
         try
         {
-            return RenderFamily(window, capacityBytes, out info, out length);
+            return RenderFamily(window, capacityBytes, out info, out length, null, out _);
         }
         finally
         {
@@ -67,12 +78,17 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IDisposable
         }
     }
 
-    private bool RenderFamily(WindowInfo window, int capacityBytes, out FrameInfo info, out int length)
+    private unsafe bool RenderFamily(WindowInfo window, int capacityBytes, out FrameInfo info, out int length,
+        ProjectionFrameConsumer? consume, out FrameWriteResult result)
     {
+        result = FrameWriteResult.Failed;
         info = default;
         length = 0;
         var hwnd = (nint)window.Hwnd;
         var family = WindowFamilyResolver.Resolve(hwnd, window.Pid, out var active);
+        if (consume != null && family.Remove(hwnd)) family.Insert(0, hwnd);
+        if (consume != null && family.Count > ProjectionFrameInfo.MaxSurfaces)
+            family.RemoveRange(1, family.Count - ProjectionFrameInfo.MaxSurfaces);
         foreach (var (member, entry) in surfaces)
             if (!family.Contains(member) || entry.Pid != window.Pid || !WindowEnumerator.IsWindowAlive(member, window.Pid))
                 Evict(member);
@@ -104,14 +120,25 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IDisposable
         wasTranslating = isTranslating;
         for (var attempt = 0; attempt < 2; attempt++)
         {
-            if (!TryGetFrameLayout(members[0].Bounds, members.Select(m => m.Bounds), capacityBytes, out _, out _))
+            if (consume != null)
+            {
+                long remaining = capacityBytes;
+                foreach (var (_, bounds) in members)
+                {
+                    if (bounds.Width <= 0 || bounds.Height <= 0 || bounds.Width > remaining / 4 / bounds.Height)
+                        return false;
+                    remaining -= 4L * bounds.Width * bounds.Height;
+                }
+            }
+            else if (!TryGetFrameLayout(members[0].Bounds, members.Select(m => m.Bounds), capacityBytes, out _, out _))
                 return false;
             foreach (var (member, bounds) in members)
             {
                 var entry = surfaces[member];
-                if (!refresh && (isTranslating || attempt != 0) && entry.HasContent &&
+                if (!refresh && (consume == null || entry.ContentVersion != 0) && (isTranslating || attempt != 0) && entry.HasContent &&
                     IsCaptureSizeCompatible(entry.LastBounds, bounds)) continue;
 
+                var comparable = entry.ContentVersion != 0 && entry.HasContent && IsCaptureSizeCompatible(entry.LastBounds, bounds);
                 entry.HasContent = false;
                 var surface = entry.Surface;
                 if (!surface.Ensure(bounds.Width, bounds.Height) ||
@@ -120,6 +147,18 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IDisposable
                 if (!Sample(member, out var current) || !printed) return false;
                 entry.HasContent = IsCaptureSizeCompatible(bounds, current);
                 entry.LastBounds = bounds;
+                if (consume != null && entry.HasContent)
+                {
+                    if (!GdiFlush()) { entry.HasContent = false; return false; }
+                    var pixels = new ReadOnlySpan<byte>((void*)surface.Pixels, bounds.Width * bounds.Height * 4);
+                    if (!comparable || !pixels.SequenceEqual(entry.LastPixels))
+                    {
+                        if (entry.LastPixels?.Length != pixels.Length) entry.LastPixels = new byte[pixels.Length];
+                        pixels.CopyTo(entry.LastPixels);
+                        entry.ContentVersion = ++nextContentVersion;
+                    }
+                }
+                else if (consume == null) entry.ContentVersion = 0;
             }
 
             var resized = false;
@@ -139,11 +178,25 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IDisposable
         }
 
         var mainRect = surfaces[hwnd].LastBounds;
+        var overlays = members.Where(m => m.Hwnd != hwnd).Select(m => m.Bounds).ToArray();
+        if (consume != null)
+        {
+            Span<CapturedSurface> captured = stackalloc CapturedSurface[members.Count];
+            for (var i = 0; i < members.Count; i++)
+            {
+                var (member, bounds) = members[i];
+                var entry = surfaces[member];
+                captured[i] = new(member, bounds.Left - mainRect.Left, bounds.Top - mainRect.Top,
+                    bounds.Width, bounds.Height, bounds.Width * 4, entry.Surface.Pixels, entry.ContentVersion);
+            }
+            var caption = WindowCaptionResolver.Resolve(hwnd, window.Pid, mainRect, active, overlays);
+            result = consume(DateTime.UtcNow.Ticks, caption, captured);
+            return result != FrameWriteResult.Failed;
+        }
         if (!TryGetFrameLayout(mainRect, members.Select(m => m.Bounds), capacityBytes, out var unionRect, out var frame) ||
             !frame.TryGetByteCount(capacityBytes, out length)) return false;
         RegionRect Relative(WindowEnumerator.Rect rect) => new(rect.Left - unionRect.Left, rect.Top - unionRect.Top,
             rect.Width, rect.Height);
-        var overlays = members.Where(m => m.Hwnd != hwnd).Select(m => m.Bounds).ToArray();
         var regions = NormalizeRegions([Relative(mainRect), .. overlays.Select(Relative)]);
         if (regions is null) return false;
 

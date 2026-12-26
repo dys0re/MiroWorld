@@ -1,4 +1,4 @@
-﻿using MiroWorld.Core;
+using MiroWorld.Core;
 
 namespace MiroWorld.Windows;
 
@@ -15,4 +15,15 @@ public interface IWindowFrameCapture
             info.TryGetByteCount(Math.Min(capacityBytes, scratch.Length), out var length) &&
             consume(info, scratch.AsSpan(0, length));
     }
+}
+
+public readonly record struct CapturedSurface(
+    long Hwnd, int OffsetX, int OffsetY, int Width, int Height, int Stride, nint Pixels, ulong ContentVersion);
+
+public delegate FrameWriteResult ProjectionFrameConsumer(
+    long timestampTicks, CaptionDragRect caption, ReadOnlySpan<CapturedSurface> surfaces);
+
+public interface IProjectionFrameCapture
+{
+    FrameWriteResult TryCaptureProjection(WindowInfo window, int capacityBytes, ProjectionFrameConsumer consume);
 }

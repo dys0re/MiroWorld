@@ -4,11 +4,12 @@ using System.Security.AccessControl;
 
 namespace MiroWorld.Windows;
 
-public sealed unsafe class SharedMemoryFrameChannel : IFrameTransport
+public sealed unsafe class SharedMemoryFrameChannel : IProjectionFrameTransport
 {
     private const int PrefixBytes = 8; // Aligned uint sequence at file offset zero.
-    private const int FrameHeaderBytes = 304;
-    private const int Version = 3;
+    private const int SurfaceDescriptorBytes = 40, FrameHeaderBytes = 32 + SurfaceDescriptorBytes * ProjectionFrameInfo.MaxSurfaces;
+    private const int LegacyWidthOffset = 48 + 16 * FrameInfo.MaxRegionRects;
+    private const int Version = 4;
     public const int MaxCapacityBytes = 64 * 1024 * 1024;
     private readonly object gate = new();
     private readonly MemoryMappedFile mapping;
@@ -110,7 +111,10 @@ public sealed unsafe class SharedMemoryFrameChannel : IFrameTransport
             // Full-fence the odd marker before touching the slot and the even marker after it.
             var stable = unchecked((uint)Interlocked.Increment(ref sequence) + 1);
             var slot = Slot(stable);
-            *(int*)slot = info.Width;
+            published = default;
+            cached[(stable >> 1) & 1] = [];
+            *(int*)slot = 0; // Legacy union; width follows the region table.
+            *(int*)(slot + LegacyWidthOffset) = info.Width;
             *(int*)(slot + 4) = info.Height;
             *(int*)(slot + 8) = info.Stride;
             *(long*)(slot + 16) = info.TimestampTicks;
@@ -131,12 +135,12 @@ public sealed unsafe class SharedMemoryFrameChannel : IFrameTransport
     private static bool TryReadHeader(byte* slot, out FrameInfo candidate)
     {
         var count = *(int*)(slot + 12);
-        if ((uint)count > FrameInfo.MaxRegionRects)
+        if (*(int*)slot != 0 || (uint)count > FrameInfo.MaxRegionRects)
         {
             candidate = default;
             return false;
         }
-        candidate = new FrameInfo(*(int*)slot, *(int*)(slot + 4), *(int*)(slot + 8), *(long*)(slot + 16),
+        candidate = new FrameInfo(*(int*)(slot + LegacyWidthOffset), *(int*)(slot + 4), *(int*)(slot + 8), *(long*)(slot + 16),
             *(int*)(slot + 24), *(int*)(slot + 28),
             new CaptionDragRect(*(int*)(slot + 32), *(int*)(slot + 36), *(int*)(slot + 40), *(int*)(slot + 44)),
             count == 0 ? null : new ReadOnlySpan<RegionRect>(slot + 48, count).ToArray());
@@ -165,6 +169,113 @@ public sealed unsafe class SharedMemoryFrameChannel : IFrameTransport
                 return false;
             lastSequence = before;
             info = candidate;
+            return true;
+        }
+    }
+
+    private ProjectionFrameInfo published;
+    private readonly SlotSurfaceState[][] cached = [[], []];
+
+    private readonly record struct SlotSurfaceState(long Hwnd, int Width, int Height, int Stride, int PixelOffset, ulong ContentVersion)
+    {
+        public SlotSurfaceState(SurfaceInfo s) : this(s.Hwnd, s.Width, s.Height, s.Stride, s.PixelOffset, s.ContentVersion) { }
+    }
+
+    private bool Validate(ReadOnlySpan<SurfaceInfo> surfaces, int payload)
+    {
+        if (surfaces.Length is < 1 or > ProjectionFrameInfo.MaxSurfaces ||
+            surfaces[0].OffsetX != 0 || surfaces[0].OffsetY != 0) return false;
+        long end = 0;
+        for (var i = 0; i < surfaces.Length; i++)
+        {
+            var s = surfaces[i];
+            if (s.Hwnd == 0 || s.ContentVersion == 0 || s.Width <= 0 || s.Height <= 0 ||
+                s.Stride != 4L * s.Width || s.PixelOffset != end) return false;
+            for (var j = 0; j < i; j++)
+                if (surfaces[j].Hwnd == s.Hwnd) return false;
+            end += s.ByteCount;
+            if (end > CapacityBytes) return false;
+        }
+        return end == payload;
+    }
+
+    public FrameWriteResult TryWriteProjectionFrame(long timestampTicks, CaptionDragRect caption,
+        ReadOnlySpan<CapturedSurface> surfaces)
+    {
+        lock (gate)
+        {
+            if (!writer || address == null || surfaces.Length is < 1 or > ProjectionFrameInfo.MaxSurfaces)
+                return FrameWriteResult.Failed;
+            var descriptors = new SurfaceInfo[surfaces.Length];
+            long payload = 0;
+            for (var i = 0; i < surfaces.Length; i++)
+            {
+                var s = surfaces[i];
+                if (s.Pixels == 0) return FrameWriteResult.Failed;
+                descriptors[i] = new(s.Hwnd, s.OffsetX, s.OffsetY, s.Width, s.Height, s.Stride, (int)payload, s.ContentVersion);
+                payload += descriptors[i].ByteCount;
+                if (payload < 0 || payload > CapacityBytes) return FrameWriteResult.Failed;
+            }
+            if (!Validate(descriptors, (int)payload)) return FrameWriteResult.Failed;
+            if (published.Caption == caption && descriptors.AsSpan().SequenceEqual(published.Surfaces))
+                return FrameWriteResult.Unchanged;
+
+            var states = Array.ConvertAll(descriptors, s => new SlotSurfaceState(s));
+            ref var sequence = ref *(int*)address;
+            var stable = unchecked((uint)Interlocked.Increment(ref sequence) + 1);
+            var slot = Slot(stable);
+            var index = (stable >> 1) & 1;
+            var previous = cached[index];
+            new Span<byte>(slot, FrameHeaderBytes).Clear();
+            *(int*)slot = descriptors.Length;
+            *(int*)(slot + 4) = (int)payload;
+            *(long*)(slot + 8) = timestampTicks;
+            *(CaptionDragRect*)(slot + 16) = caption;
+            descriptors.CopyTo(new Span<SurfaceInfo>(slot + 32, descriptors.Length));
+            for (var i = 0; i < descriptors.Length; i++)
+            {
+                var s = descriptors[i];
+                // A reordered descriptor can still reuse bytes at the same offset.
+                if (Array.IndexOf(previous, states[i]) >= 0) continue;
+                new ReadOnlySpan<byte>((void*)surfaces[i].Pixels, (int)s.ByteCount)
+                    .CopyTo(new Span<byte>(slot + FrameHeaderBytes + s.PixelOffset, (int)s.ByteCount));
+            }
+            cached[index] = states;
+            published = new(timestampTicks, caption, descriptors, (int)payload);
+            Interlocked.Increment(ref sequence);
+            return FrameWriteResult.Published;
+        }
+    }
+
+    public bool TryReadProjectionFrame(ref byte[] scratch, out ProjectionFrameInfo frame, ref uint? lastSequence,
+        IReadOnlyDictionary<long, ulong>? appliedVersions = null)
+    {
+        frame = default;
+        lock (gate)
+        {
+            if (address == null) return false;
+            ref var sequence = ref *(uint*)address;
+            var before = Volatile.Read(ref sequence);
+            if ((before & 1) != 0 || lastSequence == before) return false;
+            var slot = Slot(before);
+            var count = *(int*)slot;
+            if (count is < 1 or > ProjectionFrameInfo.MaxSurfaces) return false;
+            var payload = *(int*)(slot + 4);
+            var descriptors = new ReadOnlySpan<SurfaceInfo>(slot + 32, count).ToArray();
+            if (!Validate(descriptors, payload)) return false;
+            var candidate = new ProjectionFrameInfo(*(long*)(slot + 8), *(CaptionDragRect*)(slot + 16), descriptors, payload);
+            if (scratch.Length < payload) scratch = new byte[payload];
+            foreach (var s in descriptors)
+            {
+                if (appliedVersions != null && appliedVersions.TryGetValue(s.Hwnd, out var version) && version == s.ContentVersion)
+                    continue;
+                new ReadOnlySpan<byte>(slot + FrameHeaderBytes + s.PixelOffset, (int)s.ByteCount)
+                    .CopyTo(scratch.AsSpan(s.PixelOffset));
+            }
+            Thread.MemoryBarrier();
+            if (Volatile.Read(ref sequence) != before) return false;
+            lastSequence = before;
+            frame = candidate;
             return true;
         }
     }

@@ -47,3 +47,23 @@ public interface IFrameTransport : IDisposable
     // A failed read may overwrite scratch. Only consume it when a read succeeds.
     bool TryReadFrame(ref byte[] scratch, out FrameInfo info, ref uint? lastSequence);
 }
+
+public readonly record struct SurfaceInfo(
+    long Hwnd, int OffsetX, int OffsetY, int Width, int Height, int Stride, int PixelOffset, ulong ContentVersion)
+{
+    public long ByteCount => (long)Stride * Height;
+}
+
+public readonly record struct ProjectionFrameInfo(
+    long TimestampTicks, CaptionDragRect Caption, SurfaceInfo[] Surfaces, int PayloadBytes)
+{
+    public const int MaxSurfaces = 16;
+    public SurfaceInfo Root => Surfaces[0];
+}
+
+public interface IProjectionFrameTransport : IFrameTransport
+{
+    FrameWriteResult TryWriteProjectionFrame(long timestampTicks, CaptionDragRect caption, ReadOnlySpan<CapturedSurface> surfaces);
+    bool TryReadProjectionFrame(ref byte[] scratch, out ProjectionFrameInfo frame, ref uint? lastSequence,
+        IReadOnlyDictionary<long, ulong>? appliedVersions = null);
+}

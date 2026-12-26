@@ -47,7 +47,10 @@ internal sealed class ProjectionSession : IDisposable
             {
                 var start = Stopwatch.GetTimestamp();
                 result = FrameWriteResult.Failed;
-                capture.TryCapture(Window, Result.CapacityBytes, consume);
+                if (capture is IProjectionFrameCapture projection && channel is SharedMemoryFrameChannel shm)
+                    result = projection.TryCaptureProjection(Window, Result.CapacityBytes, shm.TryWriteProjectionFrame);
+                else
+                    capture.TryCapture(Window, Result.CapacityBytes, consume);
                 var interval = CaptureInterval(result, ref unchanged);
                 var delay = Math.Max(0, interval - (int)Stopwatch.GetElapsedTime(start).TotalMilliseconds);
                 if (token.WaitHandle.WaitOne(delay)) break;
