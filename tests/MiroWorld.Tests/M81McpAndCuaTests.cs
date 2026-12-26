@@ -91,7 +91,7 @@ public sealed class M81McpAndCuaTests
             using var pipe = ChildSessionPipeSecurity.CreateClient(pipeName);
             await pipe.ConnectAsync(budget.Token);
             var request = new McpBridgeRequest(McpBridgeProtocol.Version, $"capture-{i}", "screenshot",
-                JsonSerializer.SerializeToElement(new { native = true }));
+                JsonSerializer.SerializeToElement(new { native = true, format = "png" }));
             await RpcMessages.WriteAsync(pipe, request, budget.Token);
             var response = await RpcMessages.ReadAsync<McpBridgeResponse>(pipe, budget.Token);
             Assert.NotNull(response);
@@ -158,7 +158,7 @@ public sealed class M81McpAndCuaTests
         }, clock);
 
         Assert.Equal("INVALID_ARGUMENT", (await Call(service, "screenshot", new { native = true, max_width = 1280 })).ErrorCode);
-        var screenshot = await Call(service, "screenshot");
+        var screenshot = await Call(service, "screenshot", new { format = "png" });
         Assert.True(screenshot.Ok, screenshot.ErrorMessage);
         var capture = Assert.Single(calls);
         Assert.Equal(OwnerRole.Agent, capture.Actor);
@@ -169,7 +169,7 @@ public sealed class M81McpAndCuaTests
         using var decoded = new MemoryStream(Convert.FromBase64String(screenshot.ImagePngBase64!));
         using var scaled = new Bitmap(decoded);
         Assert.Equal(new Size(1280, 720), scaled.Size);
-        Assert.Equal(png, (await Call(service, "screenshot", new { native = true })).ImagePngBase64);
+        Assert.Equal(png, (await Call(service, "screenshot", new { native = true, format = "png" })).ImagePngBase64);
 
         var id = ScreenshotId(screenshot);
         var point = new { screenshot_id = id, x = 1279, y = 719, direction = "down" };
@@ -252,7 +252,7 @@ public sealed class M81McpAndCuaTests
         Assert.Empty(init.GetProperty("capabilities").GetProperty("tools").EnumerateObject());
         Assert.Empty(replies[1].GetProperty("result").EnumerateObject());
         var tools = replies[2].GetProperty("result").GetProperty("tools");
-        Assert.Equal(new[] { "list_windows", "screenshot", "click", "double_click", "right_click", "mouse_move", "scroll", "type", "key" },
+        Assert.Equal(new[] { "list_windows", "screenshot", "click", "double_click", "right_click", "mouse_move", "scroll", "drag", "type", "key" },
             tools.EnumerateArray().Select(t => t.GetProperty("name").GetString()!["miroworld_".Length..]));
         Assert.All(tools.EnumerateArray(), t => Assert.False(t.GetProperty("inputSchema").GetProperty("additionalProperties").GetBoolean()));
         var result = replies[3].GetProperty("result");

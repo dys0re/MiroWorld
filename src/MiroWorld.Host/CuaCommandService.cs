@@ -12,12 +12,14 @@ internal sealed record CuaScreenshotContext(string WindowId, CuaWindowTarget Tar
     int ImageWidth, int ImageHeight, int NativeWidth, int NativeHeight, int AnchorOffsetX, int AnchorOffsetY);
 
 internal sealed class CuaCommandService(
-    Func<long, RpcRequest, CancellationToken, Task<RpcResponse>> send, TimeProvider? clock = null)
+    Func<long, RpcRequest, CancellationToken, Task<RpcResponse>> send, TimeProvider? clock = null,
+    Func<int, CancellationToken, Task>? delay = null)
 {
     private const int ScreenshotCapacity = 64;
     private static readonly TimeSpan ScreenshotLifetime = TimeSpan.FromSeconds(60);
     private readonly TimeProvider time = clock ?? TimeProvider.System;
     private readonly object gate = new();
+    private readonly SemaphoreSlim pointerGate = new(1, 1);
     private readonly Dictionary<string, CuaWindowTarget> windows = new(StringComparer.Ordinal);
     private readonly Dictionary<CuaWindowTarget, string> windowIds = new();
     private readonly Dictionary<string, CuaScreenshotContext> screenshots = new(StringComparer.Ordinal);
@@ -62,10 +64,12 @@ internal sealed class CuaCommandService(
                         return Ok(req, new { windows = listed, count = listed.Length });
                     }
                 case "screenshot":
-                    args.Allow("window_id", "max_width", "max_height", "native");
+                    args.Allow("window_id", "max_width", "max_height", "native", "format");
                     return await ScreenshotAsync(req, args, current, ct).ConfigureAwait(false);
-                case "click" or "double_click" or "right_click" or "mouse_move" or "scroll":
-                    return await PointerAsync(req, args, current, ct).ConfigureAwait(false);
+                case "click" or "double_click" or "right_click" or "mouse_move" or "scroll" or "drag":
+                    await pointerGate.WaitAsync(ct).ConfigureAwait(false);
+                    try { return await PointerAsync(req, args, current, ct).ConfigureAwait(false); }
+                    finally { pointerGate.Release(); }
                 case "type" or "key":
                     var field = req.Operation == "type" ? "text" : "key";
                     args.Allow("window_id", field);
@@ -98,6 +102,12 @@ internal sealed class CuaCommandService(
 
     private async Task<McpBridgeResponse> ScreenshotAsync(McpBridgeRequest req, Arguments args, long current, CancellationToken ct)
     {
+        var mimeType = args.String("format", errorCode: "INVALID_ARGUMENTS") switch
+        {
+            null or "jpeg" => "image/jpeg",
+            "png" => "image/png",
+            _ => throw new CommandError("INVALID_ARGUMENTS", "format must be jpeg or png.")
+        };
         var native = args.Boolean("native");
         if (native && (args.Has("max_width") || args.Has("max_height")))
             throw Invalid("native cannot be combined with max_width or max_height.");
@@ -108,8 +118,9 @@ internal sealed class CuaCommandService(
             hwnd: target.Hwnd, targetPid: target.Pid, actor: OwnerRole.Agent), ct).ConfigureAwait(false)).ReadResult<CaptureWindowPngResult>();
         if (result.Hwnd != target.Hwnd || result.Width <= 0 || result.Height <= 0)
             throw new InvalidDataException("Invalid screenshot dimensions or target.");
-        var (width, height, png) = native ? (result.Width, result.Height, result.PngBase64) : Resize(result, maxWidth, maxHeight);
-        if (png.Length > McpBridgeProtocol.MaxResponseBytes - 4096)
+        var (width, height, image) = EncodeImage(result, native ? result.Width : maxWidth,
+            native ? result.Height : maxHeight, mimeType);
+        if (image.Length > McpBridgeProtocol.MaxResponseBytes - 4096)
             return Error(req, "IMAGE_TOO_LARGE", "The screenshot exceeds the bridge limit. Request smaller dimensions.");
 
         lock (gate)
@@ -125,15 +136,21 @@ internal sealed class CuaCommandService(
             {
                 screenshot_id = screenshotId, window_id = windowId, image_width = width, image_height = height,
                 native_width = result.Width, native_height = result.Height, anchor_offset_x = result.AnchorOffsetX,
-                anchor_offset_y = result.AnchorOffsetY, has_expanded_bounds = result.HasExpandedBounds
-            }, png);
+                anchor_offset_y = result.AnchorOffsetY, has_expanded_bounds = result.HasExpandedBounds, mime_type = mimeType
+            }, image, mimeType);
         }
     }
 
     private async Task<McpBridgeResponse> PointerAsync(McpBridgeRequest req, Arguments args, long current, CancellationToken ct)
     {
         var scroll = req.Operation == "scroll";
-        args.Allow(scroll ? ["screenshot_id", "window_id", "x", "y", "direction", "amount"] : ["screenshot_id", "window_id", "x", "y"]);
+        var drag = req.Operation == "drag";
+        args.Allow(req.Operation switch
+        {
+            "drag" => ["screenshot_id", "window_id", "start_x", "start_y", "end_x", "end_y", "duration_ms", "button"],
+            "scroll" => ["screenshot_id", "window_id", "x", "y", "direction", "amount"],
+            _ => ["screenshot_id", "window_id", "x", "y"]
+        });
         var id = args.String("screenshot_id", 64, required: true)!;
         var windowId = args.String("window_id", 64);
         CuaScreenshotContext context;
@@ -146,21 +163,46 @@ internal sealed class CuaCommandService(
                 return Error(req, "STALE_SCREENSHOT", "Take a fresh screenshot of the target window.");
             target = SelectWindow(windowId, windows, context.Target, [], current);
         }
-        var x = args.Integer("x", 0, context.ImageWidth - 1);
-        var y = args.Integer("y", 0, context.ImageHeight - 1);
-        var (windowX, windowY) = MapImagePointToWindow(x, y, context.ImageWidth, context.ImageHeight,
-            context.NativeWidth, context.NativeHeight, context.AnchorOffsetX, context.AnchorOffsetY);
+        (int X, int Y) MapPoint(string x, string y) => MapImagePointToWindow(
+            args.Integer(x, 0, context.ImageWidth - 1), args.Integer(y, 0, context.ImageHeight - 1),
+            context.ImageWidth, context.ImageHeight, context.NativeWidth, context.NativeHeight,
+            context.AnchorOffsetX, context.AnchorOffsetY);
+
+        if (drag)
+        {
+            var start = MapPoint("start_x", "start_y");
+            var end = MapPoint("end_x", "end_y");
+            var durationMs = args.Integer("duration_ms", 50, 1500, 350);
+            var button = args.String("button") switch
+            {
+                null or "left" => MouseButtonKind.Left,
+                "right" => MouseButtonKind.Right,
+                "middle" => MouseButtonKind.Middle,
+                _ => throw Invalid("button must be left, right, or middle.")
+            };
+            await DragAsync(target, start, end, durationMs, button, ct).ConfigureAwait(false);
+            return Ok(req, new { executed = true });
+        }
+
+        var (windowX, windowY) = MapPoint("x", "y");
         var kind = req.Operation switch
         {
             "double_click" => InputEventKind.DoubleClick,
             "mouse_move" => InputEventKind.MouseMove,
-            "scroll" => InputEventKind.MouseWheel,
             _ => InputEventKind.Click
         };
         var delta = 0;
         if (scroll)
         {
-            var direction = args.String("direction") switch { "up" => 120, "down" => -120, _ => throw Invalid("direction must be up or down.") };
+            var (wheel, direction) = args.String("direction") switch
+            {
+                "up" => (InputEventKind.MouseWheel, 120),
+                "down" => (InputEventKind.MouseWheel, -120),
+                "right" => (InputEventKind.MouseHWheel, 120),
+                "left" => (InputEventKind.MouseHWheel, -120),
+                _ => throw Invalid("direction must be up, down, left, or right.")
+            };
+            kind = wheel;
             delta = direction * args.Integer("amount", 1, 20, 3);
         }
         return await SendInputAsync(req, target, new(kind, OwnerRole.Agent, X: windowX, Y: windowY,
@@ -168,11 +210,68 @@ internal sealed class CuaCommandService(
                 ? req.Operation == "right_click" ? MouseButtonKind.Right : MouseButtonKind.Left : null, WheelDelta: delta), ct).ConfigureAwait(false);
     }
 
-    private async Task<McpBridgeResponse> SendInputAsync(McpBridgeRequest req, CuaWindowTarget target, WindowInputEvent input, CancellationToken ct)
+    private async Task DragAsync(CuaWindowTarget target, (int X, int Y) start, (int X, int Y) end,
+        int durationMs, MouseButtonKind button, CancellationToken ct)
+    {
+        async Task SendStepAsync(InputEventKind kind, (int X, int Y) point, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!await ExecuteInputAsync(target, new(kind, OwnerRole.Agent, X: point.X, Y: point.Y,
+                Button: kind == InputEventKind.MouseMove ? null : button), token).ConfigureAwait(false))
+                throw new CommandError("COMMAND_FAILED", $"The child did not execute {kind}.");
+        }
+
+        var points = BuildDragPoints(start.X, start.Y, end.X, end.Y, durationMs);
+        var stepDelayMs = durationMs / points.Length;
+        await SendStepAsync(InputEventKind.MouseDown, start, ct).ConfigureAwait(false);
+        var lastPoint = start;
+        var movesCompleted = false;
+        try
+        {
+            foreach (var point in points)
+            {
+                await (delay?.Invoke(stepDelayMs, ct) ?? Task.Delay(stepDelayMs, ct)).ConfigureAwait(false);
+                await SendStepAsync(InputEventKind.MouseMove, point, ct).ConfigureAwait(false);
+                lastPoint = point;
+            }
+            ct.ThrowIfCancellationRequested();
+            movesCompleted = true;
+        }
+        finally
+        {
+            // Release independently of the caller's cancellation, without masking a failed move.
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            try
+            {
+                await SendStepAsync(InputEventKind.MouseUp, lastPoint, cleanup.Token)
+                    .WaitAsync(cleanup.Token).ConfigureAwait(false);
+            }
+            catch (Exception) when (!movesCompleted) { }
+        }
+    }
+
+    internal static (int X, int Y)[] BuildDragPoints(int startX, int startY, int endX, int endY, int durationMs)
+    {
+        var steps = Math.Clamp(durationMs / 25, 2, 30);
+        var points = new (int X, int Y)[steps];
+        for (var i = 1; i < steps; i++)
+        {
+            var fraction = (double)i / steps;
+            points[i - 1] = ((int)Math.Round(startX + (endX - (double)startX) * fraction),
+                (int)Math.Round(startY + (endY - (double)startY) * fraction));
+        }
+        points[^1] = (endX, endY);
+        return points;
+    }
+
+    private async Task<McpBridgeResponse> SendInputAsync(McpBridgeRequest req, CuaWindowTarget target, WindowInputEvent input, CancellationToken ct) =>
+        Ok(req, new { executed = await ExecuteInputAsync(target, input, ct).ConfigureAwait(false) });
+
+    private async Task<bool> ExecuteInputAsync(CuaWindowTarget target, WindowInputEvent input, CancellationToken ct)
     {
         var response = await SendAsync(target.SessionGeneration, RpcRequest.Create(RpcAction.SendWindowInput,
             hwnd: target.Hwnd, targetPid: target.Pid, input: input), ct).ConfigureAwait(false);
-        return Ok(req, new { executed = response.ReadResult<SendWindowInputResult>().Executed });
+        return response.ReadResult<SendWindowInputResult>().Executed;
     }
 
     private async Task<WindowInfo[]> ListAgentWindowsAsync(long current, CancellationToken ct) =>
@@ -253,32 +352,45 @@ internal sealed class CuaCommandService(
         return (nativeX - anchorOffsetX, nativeY - anchorOffsetY);
     }
 
-    private static (int Width, int Height, string Png) Resize(CaptureWindowPngResult source, int maxWidth, int maxHeight)
+    private static (int Width, int Height, string Image) EncodeImage(CaptureWindowPngResult source, int maxWidth, int maxHeight, string mimeType)
     {
-        var scale = Math.Min((double)maxWidth / source.Width, (double)maxHeight / source.Height);
-        if (scale >= 1) return (source.Width, source.Height, source.PngBase64);
+        var scale = Math.Min(1d, Math.Min((double)maxWidth / source.Width, (double)maxHeight / source.Height));
+        if (scale >= 1 && mimeType == "image/png") return (source.Width, source.Height, source.PngBase64);
         var width = Math.Max(1, (int)Math.Round(source.Width * scale));
         var height = Math.Max(1, (int)Math.Round(source.Height * scale));
         using var bytes = new MemoryStream(Convert.FromBase64String(source.PngBase64));
         using var original = new Bitmap(bytes);
         if (original.Width != source.Width || original.Height != source.Height)
             throw new InvalidDataException("PNG dimensions did not match capture metadata.");
-        using var resized = new Bitmap(width, height, PixelFormat.Format32bppPArgb);
-        using (var graphics = Graphics.FromImage(resized))
-        using (var attributes = new ImageAttributes())
+        using var resized = scale < 1 ? new Bitmap(width, height, PixelFormat.Format32bppPArgb) : null;
+        if (resized is not null)
         {
+            using var graphics = Graphics.FromImage(resized);
+            using var attributes = new ImageAttributes();
             graphics.CompositingMode = CompositingMode.SourceCopy;
             graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
             attributes.SetWrapMode(WrapMode.TileFlipXY);
             graphics.DrawImage(original, new Rectangle(0, 0, width, height), 0, 0, original.Width, original.Height, GraphicsUnit.Pixel, attributes);
         }
+        var image = resized ?? original;
         using var encoded = new MemoryStream();
-        resized.Save(encoded, ImageFormat.Png);
+        if (mimeType == "image/jpeg")
+        {
+            var codec = ImageCodecInfo.GetImageEncoders().First(encoder => encoder.FormatID == ImageFormat.Jpeg.Guid);
+            using var parameters = new EncoderParameters(1);
+            parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 85L);
+            image.Save(encoded, codec, parameters);
+        }
+        else
+        {
+            image.Save(encoded, ImageFormat.Png);
+        }
         return (width, height, Convert.ToBase64String(encoded.GetBuffer(), 0, (int)encoded.Length));
     }
 
-    private static McpBridgeResponse Ok<T>(McpBridgeRequest req, T data, string? png = null) =>
-        new(McpBridgeProtocol.Version, req.Id, true, Data: JsonSerializer.SerializeToElement(data), ImagePngBase64: png);
+    private static McpBridgeResponse Ok<T>(McpBridgeRequest req, T data, string? image = null, string? mimeType = null) =>
+        new(McpBridgeProtocol.Version, req.Id, true, Data: JsonSerializer.SerializeToElement(data),
+            ImagePngBase64: image, ImageMimeType: mimeType);
 
     internal static McpBridgeResponse Error(McpBridgeRequest req, string code, string message, bool retryable = false) =>
         new(McpBridgeProtocol.Version, req.Id, false, code, message, retryable);
@@ -310,11 +422,11 @@ internal sealed class CuaCommandService(
         public string? KeySpec() => values.TryGetValue("key", out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
         public bool Has(string name) => values.ContainsKey(name);
-        public string? String(string name, int maxLength = int.MaxValue, bool required = false)
+        public string? String(string name, int maxLength = int.MaxValue, bool required = false, string errorCode = "INVALID_ARGUMENT")
         {
             if (!values.TryGetValue(name, out var value) && !required) return null;
             if (value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 } s && s.Length <= maxLength) return s;
-            throw Invalid($"{name} must be a non-empty string within its length limit.");
+            throw new CommandError(errorCode, $"{name} must be a non-empty string within its length limit.");
         }
 
         public int Integer(string name, int min, int max, int? defaultValue = null)

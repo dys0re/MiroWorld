@@ -8,7 +8,7 @@ public sealed record McpBridgeRequest([property: JsonRequired] int Version, [pro
 
 public sealed record McpBridgeResponse([property: JsonRequired] int Version, [property: JsonRequired] string Id,
     [property: JsonRequired] bool Ok, string? ErrorCode = null, string? ErrorMessage = null, bool Retryable = false,
-    JsonElement? Data = null, string? ImagePngBase64 = null);
+    JsonElement? Data = null, string? ImagePngBase64 = null, string? ImageMimeType = null);
 
 public static class McpBridgeProtocol
 {

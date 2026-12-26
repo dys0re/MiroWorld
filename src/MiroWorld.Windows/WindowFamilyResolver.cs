@@ -31,7 +31,7 @@ internal static class WindowFamilyResolver
 
     internal static bool AllowsMenuOrCapture(InputEventKind kind) => kind is
         InputEventKind.MouseDown or InputEventKind.MouseUp or InputEventKind.MouseMove or
-        InputEventKind.Click or InputEventKind.DoubleClick or InputEventKind.MouseWheel;
+        InputEventKind.Click or InputEventKind.DoubleClick or InputEventKind.MouseWheel or InputEventKind.MouseHWheel;
 
     internal static bool IsInputTargetEligible(InputEventKind kind, bool isForegroundInFamily, bool hasFamilyMenuOrCapture) =>
         isForegroundInFamily || (AllowsMenuOrCapture(kind) && hasFamilyMenuOrCapture);

@@ -19,6 +19,15 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
     private byte[] screenshotScratch = [];
     private readonly OwnershipCoordinator ownership = new();
     private readonly ConcurrentDictionary<long, ProjectionSession> projections = new();
+    // Owned by the serial RPC loop, including its disconnect callback.
+    private readonly Dictionary<(long Hwnd, int Pid), AgentHeldButtons> agentHeldButtons = new();
+
+    private sealed class AgentHeldButtons(WindowInfo window)
+    {
+        public WindowInfo Window { get; set; } = window;
+        public (int? X, int? Y, double? NormX, double? NormY) Point { get; set; }
+        public HashSet<MouseButtonKind> Buttons { get; } = [];
+    }
 
     public async Task RunAsync(CancellationToken cancellationToken = default)
     {
@@ -65,6 +74,11 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
             live[window.Hwnd] = window.Pid;
         // Missing from the visible enumeration does not mean the HWND was destroyed.
         ownership.ReconcileLiveWindows(live, (hwnd, pid) => WindowEnumerator.IsWindowAlive((nint)hwnd, pid));
+        foreach (var key in agentHeldButtons.Keys.ToArray())
+        {
+            if (live.TryGetValue(key.Hwnd, out var pid) ? pid != key.Pid : !WindowEnumerator.IsWindowAlive((nint)key.Hwnd, key.Pid))
+                agentHeldButtons.Remove(key);
+        }
         foreach (var (hwnd, projection) in projections)
         {
             if ((!live.TryGetValue(hwnd, out var pid) || pid != projection.Window.Pid) &&
@@ -100,9 +114,51 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
             return RpcResponse.Reject(request.Id, "INVALID: A valid input event is required.");
         if (!ownership.CanExecuteInput(window.Hwnd, window.Pid, input.Actor, out var reason))
             return RpcResponse.Reject(request.Id, "CONFLICT: " + reason);
-        return injector.TrySendInput(window, input, out var error)
-            ? RpcResponse.Ok(request.Id, new SendWindowInputResult(window.Hwnd, true))
-            : RpcResponse.Reject(request.Id, "REJECTED: " + error);
+        if (!injector.TrySendInput(window, input, out var error))
+            return RpcResponse.Reject(request.Id, "REJECTED: " + error);
+        if (input.Actor == OwnerRole.Agent)
+            TrackAgentButtons(window, input);
+        return RpcResponse.Ok(request.Id, new SendWindowInputResult(window.Hwnd, true));
+    }
+
+    private void TrackAgentButtons(WindowInfo window, WindowInputEvent input)
+    {
+        var key = (window.Hwnd, window.Pid);
+        agentHeldButtons.TryGetValue(key, out var held);
+        switch (input.Kind)
+        {
+            case InputEventKind.MouseDown when input.Button is { } down:
+                if (held is null)
+                    agentHeldButtons.Add(key, held = new AgentHeldButtons(window));
+                held.Buttons.Add(down);
+                break;
+            case InputEventKind.MouseUp when input.Button is { } up:
+                if (held is not null && held.Buttons.Remove(up) && held.Buttons.Count == 0)
+                    agentHeldButtons.Remove(key);
+                return;
+            case InputEventKind.MouseMove when held is not null:
+                break;
+            default:
+                return;
+        }
+        held.Window = window;
+        held.Point = (input.X, input.Y, input.NormX, input.NormY);
+    }
+
+    private void ReleaseAgentHeldButtons()
+    {
+        foreach (var key in agentHeldButtons.Keys.ToArray())
+        {
+            if (!agentHeldButtons.Remove(key, out var held))
+                continue;
+            var (x, y, normX, normY) = held.Point;
+            foreach (var button in held.Buttons)
+            {
+                // Internal cleanup only: RPC input still goes through the ownership check.
+                try { injector.TrySendInput(held.Window, new(InputEventKind.MouseUp, OwnerRole.Human, normX, normY, x, y, button), out _); }
+                catch (Exception) { } // A failed release must not interrupt takeover or other releases.
+            }
+        }
     }
 
     private RpcResponse ResizeWindow(RpcRequest request)
@@ -196,6 +252,11 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         if (!projections.TryRemove(hwnd, out var projection))
             return false;
         projection.Dispose();
+        var key = (hwnd, projection.Window.Pid);
+        if (agentHeldButtons.ContainsKey(key) &&
+            !WindowEnumerator.IsWindowAlive((nint)hwnd, key.Pid) &&
+            (!hasWindowOverride || !enumerate().Any(window => window.Hwnd == hwnd && window.Pid == key.Pid)))
+            agentHeldButtons.Remove(key);
         return true;
     }
 
@@ -206,8 +267,12 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         if (request.Owner is not { } owner || !Enum.IsDefined(owner))
             return RpcResponse.Reject(request.Id, "A visible HWND and valid owner are required.");
         var result = ownership.SetWindowOwner(window.Hwnd, window.Pid, owner);
-        if (owner == OwnerRole.Human && !injector.TryActivateWindow(window, out var error))
-            Trace.TraceWarning("Could not activate Human-owned window 0x{0:X}: {1}", window.Hwnd, error);
+        if (owner == OwnerRole.Human)
+        {
+            ReleaseAgentHeldButtons();
+            if (!injector.TryActivateWindow(window, out var error))
+                Trace.TraceWarning("Could not activate Human-owned window 0x{0:X}: {1}", window.Hwnd, error);
+        }
         return RpcResponse.Ok(request.Id, result);
     }
 
@@ -215,7 +280,10 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
     {
         if (request.Owner is not { } owner || !Enum.IsDefined(owner))
             return RpcResponse.Reject(request.Id, "A valid input owner is required.");
-        return RpcResponse.Ok(request.Id, ownership.SetInputOwner(owner));
+        var result = ownership.SetInputOwner(owner);
+        if (owner == OwnerRole.Human)
+            ReleaseAgentHeldButtons();
+        return RpcResponse.Ok(request.Id, result);
     }
 
     private RpcResponse Shutdown(RpcRequest request)
@@ -226,6 +294,7 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
 
     private void ReleaseAll()
     {
+        ReleaseAgentHeldButtons();
         foreach (var hwnd in projections.Keys)
             StopProjection(hwnd);
         ownership.ReleaseAllOnDisconnect();
