@@ -7,6 +7,7 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IProjectionFr
 {
     private const uint RenderFullContent = 2;
     private const uint Blackness = 0x00000042;
+    private const uint CursorShowing = 0x00000001;
 
     public bool TryCapture(WindowInfo window, int capacityBytes, ref byte[] scratch, out FrameInfo info)
     {
@@ -190,7 +191,7 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IProjectionFr
                     bounds.Width, bounds.Height, bounds.Width * 4, entry.Surface.Pixels, entry.ContentVersion);
             }
             var caption = WindowCaptionResolver.Resolve(hwnd, window.Pid, mainRect, active, overlays);
-            result = consume(DateTime.UtcNow.Ticks, caption, captured);
+            result = consume(DateTime.UtcNow.Ticks, caption, captured, SampleCursor(mainRect, members));
             return result != FrameWriteResult.Failed;
         }
         if (!TryGetFrameLayout(mainRect, members.Select(m => m.Bounds), capacityBytes, out var unionRect, out var frame) ||
@@ -214,6 +215,23 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IProjectionFr
         if (!GdiFlush()) return false;
         info = frame with { Regions = regions, Caption = WindowCaptionResolver.Resolve(hwnd, window.Pid, mainRect, active, overlays) };
         return true;
+    }
+
+    private static CursorOverlay SampleCursor(WindowEnumerator.Rect root,
+        List<(nint Hwnd, WindowEnumerator.Rect Bounds)> members)
+    {
+        var info = new CursorInfo { Size = (uint)Marshal.SizeOf<CursorInfo>() };
+        if (!GetCursorInfo(ref info) || (info.Flags & CursorShowing) == 0) return default;
+
+        var visible = false;
+        foreach (var (_, bounds) in members)
+        {
+            if (info.X < bounds.Left || info.X >= bounds.Right || info.Y < bounds.Top || info.Y >= bounds.Bottom)
+                continue;
+            visible = true;
+            break;
+        }
+        return new(info.X - root.Left, info.Y - root.Top, visible);
     }
 
     internal static RegionRect[]? NormalizeRegions(RegionRect[] regions)
@@ -305,6 +323,15 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IProjectionFr
         public uint ColorsUsed, ColorsImportant;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CursorInfo
+    {
+        public uint Size, Flags;
+        public nint Cursor;
+        public int X, Y;
+    }
+
+    [DllImport("user32.dll")] private static extern bool GetCursorInfo(ref CursorInfo info);
     [DllImport("user32.dll")] private static extern bool PrintWindow(nint hwnd, nint dc, uint flags);
     [DllImport("gdi32.dll")] private static extern nint CreateCompatibleDC(nint dc);
     [DllImport("gdi32.dll")] private static extern nint CreateDIBSection(nint dc, ref BitmapInfoHeader header, uint usage,

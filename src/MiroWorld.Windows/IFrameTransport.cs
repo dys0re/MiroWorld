@@ -54,8 +54,11 @@ public readonly record struct SurfaceInfo(
     public long ByteCount => (long)Stride * Height;
 }
 
+// Signed physical pixel coordinates relative to the projected root window.
+public readonly record struct CursorOverlay(int X, int Y, bool Visible);
+
 public readonly record struct ProjectionFrameInfo(
-    long TimestampTicks, CaptionDragRect Caption, SurfaceInfo[] Surfaces, int PayloadBytes)
+    long TimestampTicks, CaptionDragRect Caption, SurfaceInfo[] Surfaces, int PayloadBytes, CursorOverlay Cursor = default)
 {
     public const int MaxSurfaces = 16;
     public SurfaceInfo Root => Surfaces[0];
@@ -63,7 +66,8 @@ public readonly record struct ProjectionFrameInfo(
 
 public interface IProjectionFrameTransport : IFrameTransport
 {
-    FrameWriteResult TryWriteProjectionFrame(long timestampTicks, CaptionDragRect caption, ReadOnlySpan<CapturedSurface> surfaces);
+    FrameWriteResult TryWriteProjectionFrame(long timestampTicks, CaptionDragRect caption,
+        ReadOnlySpan<CapturedSurface> surfaces, CursorOverlay cursor = default);
     bool TryReadProjectionFrame(ref byte[] scratch, out ProjectionFrameInfo frame, ref uint? lastSequence,
         IReadOnlyDictionary<long, ulong>? appliedVersions = null);
 }
