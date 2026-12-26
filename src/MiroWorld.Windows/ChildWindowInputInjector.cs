@@ -46,19 +46,19 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
                 long y = (long)rect.Top + ResolveCoordinate(input.Y, input.NormY, rect.Height);
                 int left = GetSystemMetrics(76), top = GetSystemMetrics(77);
                 int width = GetSystemMetrics(78), height = GetSystemMetrics(79);
-                if (x < left || x >= (long)left + width || x > int.MaxValue ||
-                    y < top || y >= (long)top + height || y > int.MaxValue)
+                var offWindowAllowed = AllowsOffWindowPointer(input.Kind,
+                    input.Kind is InputEventKind.MouseMove or InputEventKind.MouseUp &&
+                    WindowFamilyResolver.HasLiveFamilyCaptureOrMoveSize(hwnd, window.Pid));
+                if (!TryResolveDesktopPoint(x, y, left, top, width, height, clampToDesktop: offWindowAllowed, out var rx, out var ry))
                     return Fail("The target point is not on the visible target window.", out error);
-                var point = new Point { X = (int)x, Y = (int)y };
-                var hit = WindowFromPoint(point);
-                if ((hit == 0 || !WindowEnumerator.IsSameProcess(hit, window.Pid) ||
-                    !WindowFamilyResolver.IsLiveFamilyMember(hwnd, window.Pid, GetAncestor(hit, 2))) &&
-                    !AllowsOffWindowPointer(input.Kind, WindowFamilyResolver.HasLiveFamilyCaptureOrMoveSize(hwnd, window.Pid)))
+                var hit = WindowFromPoint(new Point { X = rx, Y = ry });
+                if (!offWindowAllowed && (hit == 0 || !WindowEnumerator.IsSameProcess(hit, window.Pid) ||
+                    !WindowFamilyResolver.IsLiveFamilyMember(hwnd, window.Pid, GetAncestor(hit, 2))))
                     return Fail("The target point is not on the visible target window.", out error);
-                if (!SetCursorPos(point.X, point.Y))
+                if (!SetCursorPos(rx, ry))
                     return Fail($"SetCursorPos failed (Win32 {Marshal.GetLastWin32Error()}).", out error);
 
-                AddMouseInputs(events, input, ToAbsolute(point.X - left, width), ToAbsolute(point.Y - top, height));
+                AddMouseInputs(events, input, ToAbsolute(rx - left, width), ToAbsolute(ry - top, height));
                 break;
         }
         var batch = events.ToArray();
@@ -66,6 +66,28 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
             return Fail("Target foreground changed before input could be sent.", out error);
         return SendInput((uint)batch.Length, batch, Marshal.SizeOf<NativeInput>()) == batch.Length
             || Fail($"SendInput did not insert the full batch (Win32 {Marshal.GetLastWin32Error()}).", out error);
+    }
+
+    internal static bool TryResolveDesktopPoint(long x, long y, int left, int top, int width, int height,
+        bool clampToDesktop, out int resolvedX, out int resolvedY)
+    {
+        resolvedX = resolvedY = 0;
+        if (width <= 0 || height <= 0)
+            return false;
+
+        long maxX = (long)left + width - 1, maxY = (long)top + height - 1;
+        if (x < left || x > maxX || y < top || y > maxY)
+        {
+            if (!clampToDesktop)
+                return false;
+            x = Math.Clamp(x, left, maxX);
+            y = Math.Clamp(y, top, maxY);
+        }
+        if (x is < int.MinValue or > int.MaxValue || y is < int.MinValue or > int.MaxValue)
+            return false;
+        resolvedX = (int)x;
+        resolvedY = (int)y;
+        return true;
     }
 
     public bool TryResizeWindow(WindowInfo window, int width, int height, out string error)

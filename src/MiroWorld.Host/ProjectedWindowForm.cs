@@ -61,7 +61,7 @@ internal sealed class ProjectedWindowForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         ShowInTaskbar = true;
         DoubleBuffered = true;
-        ResizeRedraw = true;
+        ResizeRedraw = false;
         BackColor = Color.FromArgb(24, 27, 32);
         taskbar.ToggleOwner += () => ToggleOwner?.Invoke();
         taskbar.OpenTaskView += () => OpenTaskView?.Invoke();
@@ -472,28 +472,39 @@ internal sealed class ProjectedWindowForm : Form
     {
         var updated = channel.TryReadFrame(ref scratch, out var frame, ref sequence);
         if (updated)
-        {
             UpdateFrame(frame);
-            if (inSizeMove || WindowState != FormWindowState.Normal || pendingResize != 0)
-                ApplyFrameRegion(redraw: !updated);
-        }
-        if (bitmap is null || inSizeMove || WindowState != FormWindowState.Normal)
+        if (bitmap is null)
             return;
-        if (pendingResize != 0 && bitmap.Size == frameBeforeResize && frameAnchor == appliedAnchor &&
-            Stopwatch.GetElapsedTime(pendingResize) < TimeSpan.FromMilliseconds(750))
-            return; // Avoid snapping back to a frame captured before the resize RPC.
+
+        // Avoid snapping back to a frame captured before the resize RPC.
+        var waitingForResize = pendingResize != 0 && bitmap.Size == frameBeforeResize && frameAnchor == appliedAnchor &&
+            Stopwatch.GetElapsedTime(pendingResize) < TimeSpan.FromMilliseconds(750);
+        if (inSizeMove || WindowState != FormWindowState.Normal || waitingForResize)
+        {
+            if (updated)
+            {
+                ApplyFrameRegion(redraw: false);
+                Invalidate();
+            }
+            return;
+        }
         pendingResize = 0;
         if (ClientSize != bitmap.Size || frameAnchor != appliedAnchor)
         {
             // WM_NCCALCSIZE makes native window size equal to client size. Move and resize together.
             var origin = Reanchor(Location, appliedAnchor, frameAnchor);
-            if (SetWindowPos(Handle, 0, origin.X, origin.Y, bitmap.Width, bitmap.Height, 0x0004 | 0x0010 | 0x0200))
+            if (SetWindowPos(Handle, 0, origin.X, origin.Y, bitmap.Width, bitmap.Height,
+                SwpNoZOrder | SwpNoActivate | SwpNoOwnerZOrder | SwpNoCopyBits | SwpNoRedraw))
                 appliedAnchor = frameAnchor;
-            ApplyFrameRegion(redraw: true);
+            ApplyFrameRegion(redraw: false);
+            RedrawWindow(Handle, 0, 0, RdwInvalidate | RdwUpdateNow | RdwNoErase);
         }
-        else if (updated || appliedRegions is null)
+        else
         {
-            ApplyFrameRegion(redraw: !updated);
+            if (updated || appliedRegions is null)
+                ApplyFrameRegion(redraw: false);
+            if (updated)
+                Invalidate();
         }
     }
 
@@ -521,7 +532,6 @@ internal sealed class ProjectedWindowForm : Form
         frameRegions = frame.Regions;
         caption = frame.Caption;
         frameAnchor = new Point(frame.AnchorOffsetX, frame.AnchorOffsetY);
-        Invalidate();
     }
 
     private RegionRect[]? frameRegions;
@@ -604,6 +614,19 @@ internal sealed class ProjectedWindowForm : Form
     [DllImport("gdi32.dll")] private static extern int CombineRgn(nint dest, nint first, nint second, int mode);
     [DllImport("gdi32.dll")] private static extern bool DeleteObject(nint obj);
     [DllImport("user32.dll")] private static extern int SetWindowRgn(nint hwnd, nint region, bool redraw);
+
+    private const uint SwpNoZOrder = 0x0004, SwpNoActivate = 0x0010, SwpNoOwnerZOrder = 0x0200,
+        SwpNoCopyBits = 0x0100, SwpNoRedraw = 0x0008;
+    private const uint RdwInvalidate = 0x0001, RdwUpdateNow = 0x0100, RdwNoErase = 0x0020;
+
+    [DllImport("user32.dll")]
+    private static extern bool RedrawWindow(nint hwnd, nint updateRect, nint updateRegion, uint flags);
+
+    protected override void OnPaintBackground(PaintEventArgs e)
+    {
+        if (bitmap is null)
+            base.OnPaintBackground(e);
+    }
 
     protected override void OnPaint(PaintEventArgs e)
     {
