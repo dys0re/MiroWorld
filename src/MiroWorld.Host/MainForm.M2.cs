@@ -32,6 +32,12 @@ internal sealed partial class MainForm
         trayMenu = new ContextMenuStrip();
         trayMenu.Items.Add("Show Console", null, (_, _) => ShowConsole());
         trayMenu.Items.Add("Task View (Ctrl+Alt+Space)", null, (_, _) => ToggleTaskView());
+        contextMenuItem = new ToolStripMenuItem();
+        contextMenuItem.Click += (_, _) => ToggleExplorerContextMenu();
+        trayMenu.Items.Add(contextMenuItem);
+        trayMenu.Opening += (_, _) => UpdateExplorerContextMenuLabel();
+        UpdateExplorerContextMenuLabel();
+        contextMenuButton.Click += (_, _) => ToggleExplorerContextMenu();
         trayMenu.Items.Add("Exit", null, (_, _) => Close());
         trayIcon = new NotifyIcon { Icon = SystemIcons.Application, Text = "MiroWorld Unity", ContextMenuStrip = trayMenu, Visible = true };
         trayIcon.DoubleClick += (_, _) => ShowConsole();
@@ -68,7 +74,7 @@ internal sealed partial class MainForm
         Bounds = new Rectangle(new Point(-32000, -32000), consoleBounds.Value.Size);
     }
 
-    private void ShowConsole()
+    internal void ShowConsole()
     {
         if (consoleBounds is { } saved)
         {
