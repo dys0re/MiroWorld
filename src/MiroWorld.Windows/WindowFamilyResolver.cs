@@ -7,6 +7,7 @@ namespace MiroWorld.Windows;
 internal static class WindowFamilyResolver
 {
     private const uint MenuFlags = 0x4 | 0x8 | 0x10;
+    private const uint MoveSizeFlag = 0x0002; // GUI_INMOVESIZE
 
     internal static bool IsFamilyMember(nint root, int pid, uint tid, nint candidate, int candidatePid,
         uint candidateTid, bool owned, string className, bool threadBelongs = true) =>
@@ -40,7 +41,7 @@ internal static class WindowFamilyResolver
         moving = 0;
         foreach (var tid in FamilyThreads(root, pid, family))
         {
-            if (TryInfo(tid, out var info) && (info.Flags & 0x0002) != 0 && info.MoveSize != 0 &&
+            if (TryInfo(tid, out var info) && (info.Flags & MoveSizeFlag) != 0 && info.MoveSize != 0 &&
                 family.Contains(GetAncestor(info.MoveSize, 2)))
             {
                 moving = info.MoveSize;
@@ -62,14 +63,37 @@ internal static class WindowFamilyResolver
         inMenuOrCapture = false;
         foreach (var tid in FamilyThreads(root, pid, family))
         {
-            if (!TryInfo(tid, out var info) || ((info.Flags & MenuFlags) == 0 && info.Capture == 0)) continue;
+            if (!TryInfo(tid, out var info)) continue;
+            if (IsLiveFamilyCaptureOrMoveSize(root, pid, info))
+            {
+                inMenuOrCapture = true;
+                return true;
+            }
+            if ((info.Flags & MenuFlags) == 0 && info.Capture == 0) continue;
             inMenuOrCapture = true;
-            if ((info.Capture != 0 && IsLiveFamilyMember(root, pid, GetAncestor(info.Capture, 2))) ||
-                ((info.Flags & MenuFlags) != 0 && IsLiveFamilyMember(root, pid, GetAncestor(info.MenuOwner != 0 ? info.MenuOwner : info.Active, 2))))
+            if ((info.Flags & MenuFlags) != 0 && IsLiveFamilyMember(root, pid, GetAncestor(info.MenuOwner != 0 ? info.MenuOwner : info.Active, 2)))
                 return true;
         }
         return false;
     }
+
+    internal static bool HasLiveFamilyCaptureOrMoveSize(nint root, int pid)
+    {
+        var rootTid = GetWindowThreadProcessId(root, out var actual);
+        if (rootTid == 0 || actual != pid) return false;
+        if (TryInfo(rootTid, out var info) && IsLiveFamilyCaptureOrMoveSize(root, pid, info)) return true;
+
+        var foreground = GetForegroundWindow();
+        if (!IsLiveFamilyMember(root, pid, foreground)) return false;
+        var foregroundTid = GetWindowThreadProcessId(foreground, out actual);
+        return foregroundTid != rootTid && actual == pid && TryInfo(foregroundTid, out info) &&
+            IsLiveFamilyCaptureOrMoveSize(root, pid, info);
+    }
+
+    private static bool IsLiveFamilyCaptureOrMoveSize(nint root, int pid, GuiInfo info) =>
+        (info.Capture != 0 && IsLiveFamilyMember(root, pid, GetAncestor(info.Capture, 2))) ||
+        ((info.Flags & MoveSizeFlag) != 0 && info.MoveSize != 0 &&
+            IsLiveFamilyMember(root, pid, GetAncestor(info.MoveSize, 2)));
 
     private static bool TryInfo(uint tid, out GuiInfo info)
     {
@@ -133,6 +157,7 @@ internal static class WindowFamilyResolver
 
     private delegate bool Callback(nint hwnd, nint state);
     [DllImport("user32.dll")] private static extern bool EnumWindows(Callback callback, nint state);
+    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint tid, ref GuiInfo info);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
     [DllImport("user32.dll")] private static extern nint GetWindow(nint hwnd, uint command);
