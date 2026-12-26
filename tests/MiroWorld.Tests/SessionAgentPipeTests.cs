@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.IO.Pipes;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using MiroWorld.Core;
 using MiroWorld.SessionAgent;
@@ -13,11 +14,18 @@ public sealed partial class SessionAgentPipeTests
     private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(5);
 
     [Fact]
-    public void CreateServerSetsActualOwnerToCurrentUser()
+    public void CreateServerUsesTokenOwnerAndGrantsFullControlOnlyToCurrentUser()
     {
         using var server = ChildSessionPipeSecurity.CreateServer($"MiroWorld-test-{Guid.NewGuid():N}");
-        var owner = server.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
-        Assert.Equal(WtsChildSessionService.CurrentUser, owner);
+        using var identity = WindowsIdentity.GetCurrent();
+        var sid = WtsChildSessionService.CurrentUser;
+        var security = server.GetAccessControl();
+        Assert.Equal(identity.Owner ?? sid, security.GetOwner(typeof(SecurityIdentifier)));
+
+        var rule = Assert.Single(security.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<PipeAccessRule>());
+        Assert.Equal(sid, rule.IdentityReference);
+        Assert.Equal(AccessControlType.Allow, rule.AccessControlType);
+        Assert.Equal(PipeAccessRights.FullControl, rule.PipeAccessRights);
     }
 
     [Fact]
