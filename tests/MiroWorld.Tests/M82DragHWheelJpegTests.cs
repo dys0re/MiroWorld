@@ -5,7 +5,9 @@ using System.Text.Json;
 using MiroWorld.Core;
 using MiroWorld.Host;
 using MiroWorld.Mcp;
+using MiroWorld.SessionAgent;
 using MiroWorld.Windows;
+using static MiroWorld.Tests.SessionAgentPipeTests;
 
 namespace MiroWorld.Tests;
 
@@ -103,6 +105,52 @@ public sealed class M82DragHWheelJpegTests
             Mouse(InputEventKind.MouseMove, 20, 10),
             Mouse(InputEventKind.MouseUp, 10, 5, MouseButtonKind.Right)
         }, harness.Inputs);
+    }
+
+    [Theory]
+    [InlineData(RpcAction.SetWindowOwner)]
+    [InlineData(RpcAction.SetInputOwner)]
+    public async Task SessionAgentReleasesHeldButtonOnHumanTakeoverAndStillRejectsAgentInput(RpcAction takeover)
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var name = $"MiroWorld-test-{Guid.NewGuid():N}";
+        var session = WtsChildSessionService.CurrentSessionId;
+        var injector = new TestInputInjector();
+        var server = new SessionAgentServer(name, session, new NamedPipeSessionValidator(), () => [Agent],
+            inputInjector: injector).RunAsync(budget.Token);
+        try
+        {
+            var timeout = TimeSpan.FromSeconds(5);
+            using var rpc = await new NamedPipeRpcClient(name, session).ConnectAsync(timeout, budget.Token);
+            Task<RpcResponse> Send(RpcRequest request) => rpc.SendAsync(request, timeout, budget.Token);
+            Task<RpcResponse> SendInput(WindowInputEvent input) => Send(RpcRequest.Create(RpcAction.SendWindowInput,
+                hwnd: Agent.Hwnd, targetPid: Agent.Pid, input: input));
+
+            Assert.True((await Send(RpcRequest.Create(RpcAction.ListWindows))).Success);
+            var down = Mouse(InputEventKind.MouseDown, 8, 9, MouseButtonKind.Right);
+            var secondDown = down with { Button = MouseButtonKind.Middle };
+            var secondUp = secondDown with { Kind = InputEventKind.MouseUp };
+            var move = Mouse(InputEventKind.MouseMove, 18, 19) with { NormX = 0.25, NormY = 0.5 };
+            foreach (var input in new[] { down, secondDown, secondUp, move })
+                Assert.True((await SendInput(input)).Success);
+
+            var request = takeover == RpcAction.SetWindowOwner
+                ? RpcRequest.Create(takeover, hwnd: Agent.Hwnd, targetPid: Agent.Pid, owner: OwnerRole.Human)
+                : RpcRequest.Create(takeover, owner: OwnerRole.Human);
+            Assert.True((await Send(request)).Success);
+            var cleanup = move with { Kind = InputEventKind.MouseUp, Actor = OwnerRole.Human, Button = down.Button };
+            var expected = new[] { down, secondDown, secondUp, move, cleanup }.Select(input => (Agent.Hwnd, input));
+            Assert.Equal(expected, injector.Inputs.ToArray());
+
+            foreach (var input in new[] { cleanup with { Actor = OwnerRole.Agent }, move })
+            {
+                var denied = await SendInput(input);
+                Assert.False(denied.Success);
+                Assert.StartsWith("CONFLICT:", denied.Error);
+            }
+            Assert.Equal(expected, injector.Inputs.ToArray());
+        }
+        finally { await StopAsync(server, budget); }
     }
 
     [Fact]
