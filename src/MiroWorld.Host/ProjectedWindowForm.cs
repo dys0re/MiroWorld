@@ -617,7 +617,7 @@ internal sealed class ProjectedWindowForm : Form
 
     private const uint SwpNoZOrder = 0x0004, SwpNoActivate = 0x0010, SwpNoOwnerZOrder = 0x0200,
         SwpNoCopyBits = 0x0100, SwpNoRedraw = 0x0008;
-    private const uint RdwInvalidate = 0x0001, RdwUpdateNow = 0x0100, RdwNoErase = 0x0004;
+    private const uint RdwInvalidate = 0x0001, RdwUpdateNow = 0x0100, RdwNoErase = 0x0020;
 
     [DllImport("user32.dll")]
     private static extern bool RedrawWindow(nint hwnd, nint updateRect, nint updateRegion, uint flags);
