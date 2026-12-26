@@ -10,7 +10,7 @@ internal sealed partial class MainForm
 {
     private static readonly TimeSpan RpcTimeout = TimeSpan.FromSeconds(6);
     private readonly System.Windows.Forms.Timer keepAlive = new() { Interval = 2500 };
-    private readonly Button taskViewButton = new() { Text = "Task View (Ctrl+Alt+Space)", AutoSize = true };
+    private readonly Button taskViewButton = new() { Text = "任务视图", AutoSize = true };
     private readonly Dictionary<long, ProjectedWindowForm> projections = new();
     private readonly WindowEnumerator windowEnumerator = new();
     private NamedPipeRpcConnection? agentConnection;
@@ -20,8 +20,9 @@ internal sealed partial class MainForm
     private bool m2Busy;
     private long? lastInputRejection;
     private long? lastResizeRejection;
-    private readonly Button hideToTray = new() { Text = "Hide to Tray (Unity)", AutoSize = true };
+    private readonly Button hideToTray = new() { Text = "收起至托盘", AutoSize = true };
     private readonly Button copyCuaToken = new() { Text = "Copy CUA Token", AutoSize = true, Enabled = false };
+    private readonly Button copyMcpConfig = new() { Text = "复制 MCP 配置", AutoSize = true };
     private NotifyIcon? trayIcon;
     private ContextMenuStrip? trayMenu;
     private Rectangle? consoleBounds;
@@ -45,8 +46,14 @@ internal sealed partial class MainForm
         UpdateExplorerContextMenuLabel();
         contextMenuButton.Click += (_, _) => ToggleExplorerContextMenu();
         StartMcp(trayMenu);
+        copyMcpConfig.Click += async (_, _) => await RunUiAsync(() =>
+        {
+            Clipboard.SetText(GetMcpJsonConfig());
+            Log("已复制 MCP 配置。");
+            return Task.CompletedTask;
+        });
         trayMenu.Items.Add("Exit", null, (_, _) => Close());
-        trayIcon = new NotifyIcon { Icon = SystemIcons.Application, Text = "MiroWorld Unity", ContextMenuStrip = trayMenu, Visible = true };
+        trayIcon = new NotifyIcon { Icon = applicationIcon ?? SystemIcons.Application, Text = "MiroWorld Unity", ContextMenuStrip = trayMenu, Visible = true };
         trayIcon.DoubleClick += (_, _) => ShowConsole();
         hideToTray.Click += (_, _) => HideConsoleToTray();
         copyCuaToken.Click += async (_, _) => await RunUiAsync(() =>
@@ -89,15 +96,17 @@ internal sealed partial class MainForm
         agentMenu.DropDownItems.Add(toggle);
         AddCopy("复制 Codex 配置（TOML）", () => $"[mcp_servers.miroworld]\ncommand = '{McpExePath}'\nargs = []");
         AddCopy("复制 Codex CLI 命令", () => $"codex mcp add miroworld -- \"{McpExePath}\"");
-        AddCopy("复制 MCP JSON 配置（Claude / Cursor / DeepSeek）", () => JsonSerializer.Serialize(new
-        {
-            mcpServers = new { miroworld = new { command = McpExePath, args = Array.Empty<string>() } }
-        }));
+        AddCopy("复制 MCP JSON 配置（Claude / Cursor / DeepSeek）", GetMcpJsonConfig);
         menu.Items.Add(agentMenu);
 
         void AddCopy(string label, Func<string> text) => agentMenu.DropDownItems.Add(label, null, async (_, _) =>
             await RunUiAsync(() => { Clipboard.SetText(text()); return Task.CompletedTask; }));
     }
+
+    private static string GetMcpJsonConfig() => JsonSerializer.Serialize(new
+    {
+        mcpServers = new { miroworld = new { command = McpExePath, args = Array.Empty<string>() } }
+    });
 
     private void StartCua()
     {
@@ -557,24 +566,32 @@ internal sealed partial class MainForm
         UpdateUi();
     }
 
-    private async Task ResetChildSessionAsync()
+    private async Task ResetChildSessionAsync(CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
         RefreshWts();
-        if (childSession is not { } targetSession || targetSession <= 0 || targetSession == parentSession)
+        var targetSession = childSession;
+
+        // Discard this ActiveX instance so a late disconnect event cannot affect the retry.
+        var staleView = view;
+        view = null;
+        ResetConnection();
+        if (workspace.State != WorkspaceState.Disconnected)
+            workspace.Disconnect();
+        try { staleView?.Disconnect(); }
+        catch (Exception ex) when (IsOperational(ex)) { Log($"RDP disconnect during reset: {ex.Message}"); }
+        try { staleView?.Dispose(); }
+        catch (Exception ex) when (IsOperational(ex)) { Log($"ActiveX cleanup: {ex.Message}"); }
+
+        if (targetSession is not > 0 || targetSession == parentSession)
         {
-            Log("No active child session to reset.");
+            Log("No active child session to log off.");
             return;
         }
-        Log($"Logging off child session {targetSession} so next Connect triggers a clean logon and auto-starts SessionAgent...");
-        if (workspace.IsConnected || workspace.State == WorkspaceState.Connecting)
-        {
-            try { view?.Disconnect(); }
-            catch (Exception ex) when (IsOperational(ex)) { }
-            ResetConnection();
-            workspace.Disconnect();
-        }
-        await Task.Run(() => wts.LogoffChildSession(targetSession));
+        Log($"Logging off child session {targetSession} so the next connection starts a fresh Agent...");
+        var loggedOff = await Task.Run(() => wts.LogoffChildSession(targetSession.Value), token);
+        token.ThrowIfCancellationRequested();
         RefreshWts();
-        Log($"Child session {targetSession} logged off. Click Connect to start a fresh session with auto-launched Agent.");
+        Log(loggedOff ? $"Child session {targetSession} logged off." : $"Child session {targetSession} was already gone.");
     }
 }

@@ -23,6 +23,8 @@ internal sealed class ProjectedWindowForm : Form
     private readonly ProjectionTextAssembler textAssembler = new();
     private Bitmap? bitmap;
     private CaptionDragRect caption;
+    private CursorOverlay cursor;
+    private Point? localCursor;
     private Point frameAnchor, appliedAnchor;
     private Icon? windowIcon;
     private byte[] scratch = [];
@@ -372,6 +374,8 @@ internal sealed class ProjectedWindowForm : Form
         else
             ApplyImeState();
         taskbar.UpdateOwnerState(role);
+        UpdateCursor();
+        foreach (var satellite in satellites.Values) satellite.UpdateCursor(cursor, role == OwnerRole.Agent);
         Invalidate();
     }
 
@@ -500,6 +504,7 @@ internal sealed class ProjectedWindowForm : Form
         var root = frame.Root;
         if (root.Hwnd != targetHwnd) return;
         caption = frame.Caption;
+        cursor = frame.Cursor;
         var size = new Size(root.Width, root.Height);
         var resized = bitmap?.Size != size;
         if (resized || appliedVersions.GetValueOrDefault(root.Hwnd) != root.ContentVersion)
@@ -540,9 +545,31 @@ internal sealed class ProjectedWindowForm : Form
                 appliedVersions[s.Hwnd] = s.ContentVersion;
             }
             if (moved) SyncSatellite(satellite);
+            satellite.UpdateCursor(cursor, OwnerRole == OwnerRole.Agent);
         }
+        UpdateCursor();
         if (reorder) OrderSatellites();
     }
+
+    private void UpdateCursor()
+    {
+        var next = MapAgentCursor(cursor, OwnerRole == OwnerRole.Agent, Point.Empty, bitmap?.Size ?? Size.Empty);
+        if (next == localCursor) return;
+        localCursor = next;
+        Invalidate();
+    }
+
+    internal static Point? MapAgentCursor(CursorOverlay cursor, bool agentOwned, Point offset, Size frame)
+    {
+        if (!agentOwned || !cursor.Visible) return null;
+        var x = (long)cursor.X - offset.X;
+        var y = (long)cursor.Y - offset.Y;
+        return x >= 0 && y >= 0 && x < frame.Width && y < frame.Height ? new Point((int)x, (int)y) : null;
+    }
+
+    internal static void PaintLocalCursor(Graphics graphics, Point point, Size frame, Size client) =>
+        DrawAgentCursor(graphics, (int)((long)point.X * client.Width / frame.Width),
+            (int)((long)point.Y * client.Height / frame.Height));
 
     private void SyncSatellite(SatelliteWindowForm satellite)
     {
@@ -686,7 +713,11 @@ internal sealed class ProjectedWindowForm : Form
     protected override void OnSizeChanged(EventArgs e)
     {
         base.OnSizeChanged(e);
-        if (channel is IProjectionFrameTransport) SyncSatellites();
+        if (channel is IProjectionFrameTransport)
+        {
+            SyncSatellites();
+            Invalidate(); // Repaint the border and the cursor at its new client scale.
+        }
         else ApplyFrameRegion();
     }
 
@@ -772,14 +803,69 @@ internal sealed class ProjectedWindowForm : Form
         else
             TextRenderer.DrawText(e.Graphics, "正在等待子会话窗口帧…", Font, ClientRectangle, Color.WhiteSmoke,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-        if (OwnerRole == OwnerRole.Agent)
+        var main = appliedRegions is { Length: > 0 } ? appliedRegions[0] : ClientRectangle;
+        DrawOwnershipBorder(e.Graphics, main, OwnerRole);
+        if (OwnerRole == OwnerRole.Agent && bitmap is { } source && localCursor is { } point)
+            PaintLocalCursor(e.Graphics, point, source.Size, ClientSize);
+    }
+
+    private static readonly Color AgentCyan = Color.FromArgb(0x00, 0xD2, 0xFF);
+    private static readonly Color AgentViolet = Color.FromArgb(0x8B, 0x5C, 0xF6);
+
+    internal static void DrawOwnershipBorder(Graphics graphics, Rectangle bounds, OwnerRole role)
+    {
+        if (bounds.Width <= 0 || bounds.Height <= 0) return;
+
+        var agent = role == OwnerRole.Agent;
+        var thickness = agent ? 3 : 2;
+        using var gradient = new LinearGradientBrush(bounds,
+            agent ? AgentCyan : Color.FromArgb(0xF5, 0x9E, 0x0B),
+            agent ? AgentViolet : Color.FromArgb(0xFB, 0x71, 0x85), LinearGradientMode.ForwardDiagonal);
+        if (agent)
         {
-            var main = appliedRegions is { Length: > 0 } ? appliedRegions[0] : ClientRectangle;
-            e.Graphics.FillRectangle(Brushes.Cyan, main.Left, main.Top, main.Width, 2);
-            e.Graphics.FillRectangle(Brushes.Cyan, main.Left, main.Bottom - 2, main.Width, 2);
-            e.Graphics.FillRectangle(Brushes.Cyan, main.Left, main.Top, 2, main.Height);
-            e.Graphics.FillRectangle(Brushes.Cyan, main.Right - 2, main.Top, 2, main.Height);
+            gradient.InterpolationColors = new ColorBlend
+            {
+                Colors = [AgentCyan, Color.FromArgb(0x3B, 0x82, 0xF6), AgentViolet],
+                Positions = [0f, 0.5f, 1f]
+            };
         }
+
+        // Fill a pixel-aligned ring rather than centering a stroke over the client edge.
+        using var ring = new GraphicsPath(FillMode.Alternate);
+        ring.AddRectangle(bounds);
+        var inside = Rectangle.Inflate(bounds, -thickness, -thickness);
+        if (inside.Width > 0 && inside.Height > 0) ring.AddRectangle(inside);
+        var state = graphics.Save();
+        try
+        {
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            graphics.PixelOffsetMode = PixelOffsetMode.Half;
+            graphics.FillPath(gradient, ring);
+        }
+        finally { graphics.Restore(state); }
+    }
+
+    internal static void DrawAgentCursor(Graphics graphics, int x, int y)
+    {
+        var state = graphics.Save();
+        try
+        {
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            graphics.CompositingMode = CompositingMode.SourceOver;
+            graphics.TranslateTransform(x, y);
+            using var halo = new SolidBrush(Color.FromArgb(55, AgentCyan));
+            graphics.FillEllipse(halo, -5, -5, 10, 10);
+
+            using var gradient = new LinearGradientBrush(new Rectangle(0, 0, 13, 16),
+                AgentCyan, AgentViolet, LinearGradientMode.ForwardDiagonal);
+            using var arrow = new GraphicsPath();
+            arrow.AddPolygon(new PointF[] { new(0, 0), new(12.5f, 9), new(7.5f, 9.5f), new(10, 14.5f),
+                new(7, 16), new(4.5f, 11), new(1, 14) });
+            using var outline = new Pen(Color.White, 1.5f) { LineJoin = LineJoin.Round };
+            graphics.FillPath(gradient, arrow);
+            graphics.DrawPath(outline, arrow);
+        }
+        finally { graphics.Restore(state); }
     }
 
     protected override void Dispose(bool disposing)

@@ -7,9 +7,11 @@ namespace MiroWorld.Windows;
 public sealed unsafe class SharedMemoryFrameChannel : IProjectionFrameTransport
 {
     private const int PrefixBytes = 8; // Aligned uint sequence at file offset zero.
-    private const int SurfaceDescriptorBytes = 40, FrameHeaderBytes = 32 + SurfaceDescriptorBytes * ProjectionFrameInfo.MaxSurfaces;
+    private const int SurfaceDescriptorBytes = 40;
+    private const int CursorOffset = 32 + SurfaceDescriptorBytes * ProjectionFrameInfo.MaxSurfaces;
+    private const int FrameHeaderBytes = CursorOffset + 16; // X, Y, visible, reserved.
     private const int LegacyWidthOffset = 48 + 16 * FrameInfo.MaxRegionRects;
-    private const int Version = 4;
+    private const int Version = 5;
     public const int MaxCapacityBytes = 64 * 1024 * 1024;
     private readonly object gate = new();
     private readonly MemoryMappedFile mapping;
@@ -200,7 +202,7 @@ public sealed unsafe class SharedMemoryFrameChannel : IProjectionFrameTransport
     }
 
     public FrameWriteResult TryWriteProjectionFrame(long timestampTicks, CaptionDragRect caption,
-        ReadOnlySpan<CapturedSurface> surfaces)
+        ReadOnlySpan<CapturedSurface> surfaces, CursorOverlay cursor = default)
     {
         lock (gate)
         {
@@ -217,7 +219,7 @@ public sealed unsafe class SharedMemoryFrameChannel : IProjectionFrameTransport
                 if (payload < 0 || payload > CapacityBytes) return FrameWriteResult.Failed;
             }
             if (!Validate(descriptors, (int)payload)) return FrameWriteResult.Failed;
-            if (published.Caption == caption && descriptors.AsSpan().SequenceEqual(published.Surfaces))
+            if (published.Caption == caption && published.Cursor == cursor && descriptors.AsSpan().SequenceEqual(published.Surfaces))
                 return FrameWriteResult.Unchanged;
 
             var states = Array.ConvertAll(descriptors, s => new SlotSurfaceState(s));
@@ -232,6 +234,9 @@ public sealed unsafe class SharedMemoryFrameChannel : IProjectionFrameTransport
             *(long*)(slot + 8) = timestampTicks;
             *(CaptionDragRect*)(slot + 16) = caption;
             descriptors.CopyTo(new Span<SurfaceInfo>(slot + 32, descriptors.Length));
+            *(int*)(slot + CursorOffset) = cursor.X;
+            *(int*)(slot + CursorOffset + 4) = cursor.Y;
+            *(int*)(slot + CursorOffset + 8) = cursor.Visible ? 1 : 0;
             for (var i = 0; i < descriptors.Length; i++)
             {
                 var s = descriptors[i];
@@ -241,7 +246,7 @@ public sealed unsafe class SharedMemoryFrameChannel : IProjectionFrameTransport
                     .CopyTo(new Span<byte>(slot + FrameHeaderBytes + s.PixelOffset, (int)s.ByteCount));
             }
             cached[index] = states;
-            published = new(timestampTicks, caption, descriptors, (int)payload);
+            published = new(timestampTicks, caption, descriptors, (int)payload, cursor);
             Interlocked.Increment(ref sequence);
             return FrameWriteResult.Published;
         }
@@ -263,7 +268,9 @@ public sealed unsafe class SharedMemoryFrameChannel : IProjectionFrameTransport
             var payload = *(int*)(slot + 4);
             var descriptors = new ReadOnlySpan<SurfaceInfo>(slot + 32, count).ToArray();
             if (!Validate(descriptors, payload)) return false;
-            var candidate = new ProjectionFrameInfo(*(long*)(slot + 8), *(CaptionDragRect*)(slot + 16), descriptors, payload);
+            var cursor = new CursorOverlay(*(int*)(slot + CursorOffset), *(int*)(slot + CursorOffset + 4),
+                *(int*)(slot + CursorOffset + 8) != 0);
+            var candidate = new ProjectionFrameInfo(*(long*)(slot + 8), *(CaptionDragRect*)(slot + 16), descriptors, payload, cursor);
             if (scratch.Length < payload) scratch = new byte[payload];
             foreach (var s in descriptors)
             {

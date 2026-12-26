@@ -1,5 +1,6 @@
 using System.Drawing.Drawing2D;
 using MiroWorld.Core;
+using MiroWorld.Windows;
 
 namespace MiroWorld.Host;
 
@@ -7,6 +8,7 @@ internal sealed class SatelliteWindowForm : Form
 {
     private readonly ProjectedWindowForm root;
     private Bitmap? bitmap;
+    private Point? localCursor;
     internal Size FrameSize => bitmap?.Size ?? Size.Empty;
     internal long GuestHwnd { get; }
     internal ulong AppliedContentVersion { get; private set; }
@@ -22,6 +24,7 @@ internal sealed class SatelliteWindowForm : Form
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
         DoubleBuffered = true;
+        ResizeRedraw = true;
         Owner = root;
         MouseDown += (_, e) => Forward(InputEventKind.MouseDown, e);
         MouseMove += (_, e) => Forward(InputEventKind.MouseMove, e);
@@ -56,6 +59,14 @@ internal sealed class SatelliteWindowForm : Form
         if (version == AppliedContentVersion && bitmap?.Size == new Size(width, height)) return;
         ProjectedWindowForm.Upload(ref bitmap, pixels, width, height, stride);
         AppliedContentVersion = version;
+        Invalidate();
+    }
+
+    internal void UpdateCursor(CursorOverlay cursor, bool agentOwned)
+    {
+        var next = ProjectedWindowForm.MapAgentCursor(cursor, agentOwned, new(OffsetX, OffsetY), FrameSize);
+        if (next == localCursor) return;
+        localCursor = next;
         Invalidate();
     }
 
@@ -105,6 +116,8 @@ internal sealed class SatelliteWindowForm : Form
             e.Graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
             e.Graphics.DrawImage(bitmap, ClientRectangle);
         }
+        if (root.OwnerRole == OwnerRole.Agent && localCursor is { } point)
+            ProjectedWindowForm.PaintLocalCursor(e.Graphics, point, bitmap.Size, ClientSize);
     }
 
     protected override void Dispose(bool disposing)

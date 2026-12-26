@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "0.8.0",
+    [string]$Version = "0.9.0",
     [string]$OutputDir = "artifacts\releases",
     [string]$NuGetSource = ""
 )
@@ -52,7 +52,8 @@ try {
         'MiroWorld.Host.exe', 'MiroWorld.Host.dll', 'MiroWorld.Host.deps.json', 'MiroWorld.Host.runtimeconfig.json',
         'MiroWorld.SessionAgent.exe', 'MiroWorld.SessionAgent.dll', 'MiroWorld.SessionAgent.deps.json', 'MiroWorld.SessionAgent.runtimeconfig.json',
         'MiroWorld.Mcp.exe', 'MiroWorld.Mcp.dll', 'MiroWorld.Mcp.deps.json', 'MiroWorld.Mcp.runtimeconfig.json',
-        'MiroWorld.Core.dll', 'MiroWorld.Windows.dll'
+        'MiroWorld.Core.dll', 'MiroWorld.Windows.dll',
+        'assets\miroworld.ico', 'assets\miroworld-hero.png'
     )
     foreach ($name in $required) {
         if (-not (Test-Path -LiteralPath (Join-Path $stageApp $name) -PathType Leaf)) {
@@ -63,7 +64,7 @@ try {
     $null = New-Item -ItemType Directory -Path $OutputDir -Force
     Invoke-DotNet @('tool', 'run', 'vpk', 'pack', '--packId', 'MiroWorld', '--packVersion', $Version, '--runtime', 'win-x64',
         '--packDir', 'artifacts\stage\app', '--mainExe', 'MiroWorld.Host.exe', '--packTitle', 'MiroWorld',
-        '--packAuthors', 'MiroWorld', '--outputDir', $OutputDir)
+        '--packAuthors', 'MiroWorld', '--icon', 'assets\miroworld.ico', '--outputDir', $OutputDir)
 
     $sums = @(Get-ChildItem -LiteralPath $OutputDir -File | Where-Object {
         $_.Extension -in '.exe', '.nupkg', '.json'

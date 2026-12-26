@@ -21,7 +21,7 @@ public readonly record struct CapturedSurface(
     long Hwnd, int OffsetX, int OffsetY, int Width, int Height, int Stride, nint Pixels, ulong ContentVersion);
 
 public delegate FrameWriteResult ProjectionFrameConsumer(
-    long timestampTicks, CaptionDragRect caption, ReadOnlySpan<CapturedSurface> surfaces);
+    long timestampTicks, CaptionDragRect caption, ReadOnlySpan<CapturedSurface> surfaces, CursorOverlay cursor = default);
 
 public interface IProjectionFrameCapture
 {
