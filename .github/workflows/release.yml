@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to package (for example, 0.7.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet tool restore
+      - run: dotnet test MiroWorld.slnx -c Release
+
+      - name: Package release
+        id: package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $requested = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_VERSION } else { $env:GITHUB_REF_NAME }
+          $ver = $requested -creplace '^v', ''
+          if ($ver -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+              throw "Invalid release version: $requested"
+          }
+          $tag = "v$ver"
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "prerelease=$($ver -match '^[0-9]+\.[0-9]+\.[0-9]+-')".ToLowerInvariant() >> $env:GITHUB_OUTPUT
+          $outputDir = 'artifacts/releases'
+          New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
+
+          # Seed Velopack's delta generation with the previous full package, if available.
+          $PSNativeCommandUseErrorActionPreference = $false
+          $previousTag = gh release view --json tagName --jq .tagName
+          if ($LASTEXITCODE -eq 0 -and $previousTag -and $previousTag -ne $tag) {
+              gh release download $previousTag --pattern 'MiroWorld-*-full.nupkg' --dir $outputDir
+              if ($LASTEXITCODE -ne 0) { Write-Warning 'Could not download the previous full package; continuing without deltas.' }
+          }
+          $seedPackages = @(Get-ChildItem -LiteralPath $outputDir -Filter '*-full.nupkg' -File)
+
+          pwsh -NoProfile -File scripts/pack-release.ps1 -Version $ver -OutputDir $outputDir
+          if ($LASTEXITCODE -ne 0) { throw 'Release packaging failed.' }
+
+          # Do not re-upload seed packages or advertise checksums for assets not attached to this release.
+          if ($seedPackages.Count) {
+              $seedNames = @($seedPackages | ForEach-Object Name)
+              foreach ($seed in $seedPackages) {
+                  if (Test-Path -LiteralPath $seed.FullName) { Remove-Item -LiteralPath $seed.FullName }
+              }
+              $sumsFile = Join-Path $outputDir 'SHA256SUMS.txt'
+              $sums = @(Get-Content -LiteralPath $sumsFile | Where-Object { ($_ -split '  ', 2)[1] -notin $seedNames })
+              Set-Content -LiteralPath $sumsFile -Value $sums -Encoding utf8NoBOM
+          }
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.package.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ steps.package.outputs.prerelease }}
+          files: artifacts/releases/*
+          fail_on_unmatched_files: true

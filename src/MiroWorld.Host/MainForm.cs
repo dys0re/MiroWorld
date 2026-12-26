@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security;
 using Microsoft.Win32;
 using MiroWorld.Core;
 using MiroWorld.Windows;
@@ -59,7 +60,7 @@ internal sealed partial class MainForm : Form
         Size = new Size(1120, 780);
         MinimumSize = new Size(680, 480);
         var toolbar = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(4) };
-        toolbar.Controls.AddRange([childStatus, enable, connect, reconnect, resetChild, mode, handshake, heartbeat, notepad, shutdown, copyCommand, taskViewButton, hideToTray, contextMenuButton]);
+        toolbar.Controls.AddRange([childStatus, enable, connect, reconnect, resetChild, mode, handshake, heartbeat, notepad, shutdown, copyCommand, taskViewButton, hideToTray, contextMenuButton, checkUpdatesButton]);
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -76,10 +77,12 @@ internal sealed partial class MainForm : Form
 
         Shown += (_, _) =>
         {
+            ClearOwnedRunOnce();
             RefreshWts();
             hotkey = new GlobalHotkeyManager(ToggleTaskView, Log);
             hotkey.Register(2, Keys.T, () => _ = ToggleActiveProjectionOwnerAsync());
             StartUnityServices();
+            StartUpdateChecks();
             if (options.StartInTray)
                 HideConsoleToTray();
             if (options.OpenTargetPath is { } path)
@@ -116,7 +119,7 @@ internal sealed partial class MainForm : Form
         UpdateUi();
     }
 
-    private string RunOnceValue => $"MiroWorldSessionAgent-{workspace.AgentPipeName}";
+    private string RunOnceValue => $"{RunOnceCleanup.ValuePrefix}{workspace.AgentPipeName}";
     private string AgentCommand => $"\"{agentPath}\" --pipe {workspace.AgentPipeName} --parent-session {parentSession.ToString(CultureInfo.InvariantCulture)}";
 
     private void RegisterAgentRunOnce()
@@ -153,6 +156,21 @@ internal sealed partial class MainForm : Form
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
             Log($"Could not clear the Agent RunOnce fallback: {ex.Message}");
+        }
+    }
+
+    private bool ClearOwnedRunOnce()
+    {
+        try
+        {
+            RunOnceCleanup.ClearOwnedEntries();
+            agentRunOnceRegistered = false;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
+        {
+            Log($"Could not clear stale Agent RunOnce entries: {ex.Message}");
+            return false;
         }
     }
 
@@ -195,7 +213,7 @@ internal sealed partial class MainForm : Form
                 };
                 candidate.LoginCompleted += () =>
                 {
-                    if (view != candidate || disconnecting)
+                    if (view != candidate || disconnecting || updating)
                         return;
                     if (workspace.State == WorkspaceState.Connecting)
                     {
@@ -241,6 +259,8 @@ internal sealed partial class MainForm : Form
 
     private void ConnectSession(bool reconnecting)
     {
+        if (updating)
+            return;
         RefreshWts();
         if (enabled != true)
             return;
@@ -449,6 +469,8 @@ internal sealed partial class MainForm : Form
 
     private async Task RunUiAsync(Func<Task> action)
     {
+        if (updating)
+            return;
         busy = true;
         UpdateUi();
         try { await action(); }
@@ -468,12 +490,12 @@ internal sealed partial class MainForm : Form
 
     private void UpdateUi()
     {
-        var connected = workspace.IsConnected && !disconnecting;
-        enable.Enabled = enabled == false && !busy;
-        connect.Enabled = enabled == true && (workspace.State is WorkspaceState.Disconnected or WorkspaceState.Faulted) && !busy;
-        reconnect.Enabled = enabled == true && !disconnecting && (workspace.State == WorkspaceState.Connecting || connected ||
+        var connected = workspace.IsConnected && !disconnecting && !updating;
+        enable.Enabled = enabled == false && !busy && !updating;
+        connect.Enabled = !updating && enabled == true && (workspace.State is WorkspaceState.Disconnected or WorkspaceState.Faulted) && !busy;
+        reconnect.Enabled = !updating && enabled == true && !disconnecting && (workspace.State == WorkspaceState.Connecting || connected ||
             ((workspace.State is WorkspaceState.Disconnected or WorkspaceState.Faulted) && !busy));
-        resetChild.Enabled = enabled == true && childSession is > 0 && childSession != parentSession && !busy && !disconnecting;
+        resetChild.Enabled = !updating && enabled == true && childSession is > 0 && childSession != parentSession && !busy && !disconnecting;
         mode.Enabled = connected;
         mode.Text = workspace.State == WorkspaceState.ConnectedInteractive ? "Mode: Take Over / Release" : "Mode: Read-Only / Take Over";
         handshake.Enabled = connected && !busy;
@@ -530,7 +552,8 @@ internal sealed partial class MainForm : Form
             try { view?.Disconnect(); }
             catch (Exception ex) when (IsOperational(ex)) { }
             ResetConnection();
-            ClearAgentRunOnce();
+            ClearOwnedRunOnce();
+            updateTimer.Dispose();
             hotkey?.Dispose();
             StopUnityServices();
             keepAlive.Dispose();

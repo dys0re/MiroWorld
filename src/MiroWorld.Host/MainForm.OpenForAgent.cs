@@ -57,7 +57,7 @@ internal sealed partial class MainForm
 
     internal async Task OpenTargetForAgentAsync(string targetPath)
     {
-        if (IsDisposed || lifetime.IsCancellationRequested)
+        if (updating || IsDisposed || lifetime.IsCancellationRequested)
             return;
         var token = lifetime.Token;
         try
@@ -66,6 +66,8 @@ internal sealed partial class MainForm
             try
             {
                 token.ThrowIfCancellationRequested();
+                if (updating)
+                    return;
                 if (!File.Exists(targetPath))
                 {
                     ReportOpenStatus($"找不到目标文件：{targetPath}", ToolTipIcon.Error);
@@ -90,6 +92,8 @@ internal sealed partial class MainForm
                         throw new InvalidOperationException("Windows 子会话功能仍未启用。");
                 }
 
+                if (updating)
+                    return;
                 var rpc = await EnsureLaunchConnectionAsync(token);
                 async Task<IReadOnlyList<WindowInfo>> ListWindowsAsync(CancellationToken ct) =>
                     (await SendAgentAsync(rpc, RpcRequest.Create(RpcAction.ListWindows), ct)).ReadResult<ListWindowsResult>().Windows;

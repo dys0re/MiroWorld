@@ -8,4 +8,7 @@
   <ItemGroup>
     <ProjectReference Include="../MiroWorld.SessionAgent/MiroWorld.SessionAgent.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Velopack" Version="1.2.161" />
+  </ItemGroup>
 </Project>

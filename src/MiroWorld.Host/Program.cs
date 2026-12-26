@@ -3,23 +3,27 @@ using System.Diagnostics;
 using System.IO;
 using System.Security;
 using MiroWorld.Windows;
+using Velopack.Locators;
 
 namespace MiroWorld.Host;
 
 internal static class Program
 {
-    internal static string HostExePath => Environment.ProcessPath is { } path &&
-        Path.GetFileName(path).Equals("MiroWorld.Host.exe", StringComparison.OrdinalIgnoreCase)
-        ? path : throw new InvalidOperationException("Run MiroWorld.Host.exe to register the Explorer menu.");
+    internal static string HostExePath
+    {
+        get
+        {
+            var path = AppUpdater.ResolveStableHostExePath(VelopackLocator.Current?.RootAppDir,
+                Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "MiroWorld.Host.exe"));
+            return Path.GetFileName(path).Equals("MiroWorld.Host.exe", StringComparison.OrdinalIgnoreCase)
+                ? path : throw new InvalidOperationException("Run MiroWorld.Host.exe to register the Explorer menu.");
+        }
+    }
 
     [STAThread]
     private static int Main(string[] args)
     {
-        LaunchCliOptions options;
-        try { options = SingleInstanceLauncher.ParseArgs(args); }
-        catch (ArgumentException) { return 2; }
-
-        if (options.EnableChildSessions)
+        if (args is ["--enable-child-sessions"])
         {
             try { WtsChildSessionService.EnableChildSessions(); return 0; }
             catch (Win32Exception ex) { return ex.NativeErrorCode == 0 ? 1 : ex.NativeErrorCode; }
@@ -27,6 +31,13 @@ internal static class Program
 
         try
         {
+            AppUpdater.ConfigureVelopackBootstrap();
+            LaunchCliOptions options;
+            try { options = SingleInstanceLauncher.ParseArgs(args); }
+            catch (ArgumentException) { return 2; }
+            if (options.EnableChildSessions)
+                return 2;
+
             if (options.RegisterContextMenu) { ExplorerContextMenu.Register(HostExePath); return 0; }
             if (options.UnregisterContextMenu) { ExplorerContextMenu.Unregister(); return 0; }
 
