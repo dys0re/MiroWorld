@@ -27,7 +27,11 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
             await new NamedPipeRpcServer(pipeName, parentSessionId, sessionValidator)
                 .RunAsync(Dispatch, cancellationToken, ReleaseAll).ConfigureAwait(false);
         }
-        finally { ReleaseAll(); }
+        finally
+        {
+            ReleaseAll();
+            if (capture is null) ((IDisposable)frameCapture).Dispose();
+        }
     }
 
     private RpcResponse Dispatch(RpcRequest request) => request.Action switch
@@ -160,7 +164,7 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         // Reserve headroom for both resizes and popup bounds outside the original window.
         try
         {
-            var projection = new ProjectionSession(window, SharedMemoryFrameChannel.CreateWriter(limit), frameCapture);
+            var projection = new ProjectionSession(window, SharedMemoryFrameChannel.CreateWriter(limit), capture);
             projections[window.Hwnd] = projection; // Only the serial RPC loop mutates the table.
             return RpcResponse.Ok(request.Id, projection.Result);
         }

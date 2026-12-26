@@ -3,13 +3,37 @@ using MiroWorld.Core;
 
 namespace MiroWorld.Windows;
 
-public sealed class PrintWindowFrameCapture : IWindowFrameCapture
+public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IDisposable
 {
     private const uint RenderFullContent = 2;
 
     public bool TryCapture(WindowInfo window, int capacityBytes, ref byte[] scratch, out FrameInfo info)
     {
+        if (!TryRender(window, capacityBytes, out info, out var length)) return false;
+        if (scratch.Length < length) scratch = new byte[length];
+        Marshal.Copy(canvas.Pixels, scratch, 0, length);
+        return true;
+    }
+
+    public unsafe bool TryCapture(WindowInfo window, int capacityBytes, FrameConsumer consume) =>
+        TryRender(window, capacityBytes, out var info, out var length) &&
+        consume(info, new ReadOnlySpan<byte>((void*)canvas.Pixels, length));
+
+    private readonly DibSurface canvas = new(), overlay = new();
+    private bool disposed;
+
+    public void Dispose()
+    {
+        disposed = true;
+        overlay.Dispose();
+        canvas.Dispose();
+    }
+
+    private bool TryRender(WindowInfo window, int capacityBytes, out FrameInfo info, out int length)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
         info = default;
+        length = 0;
         var hwnd = (nint)window.Hwnd;
         if (!WindowEnumerator.IsWindowAlive(hwnd, window.Pid) || !WindowEnumerator.TryGetVisibleBounds(hwnd, out var mainRect))
             return false;
@@ -24,52 +48,38 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture
         }
         if (!members.Exists(member => member.Hwnd == hwnd) ||
             !TryGetFrameLayout(mainRect, members.Select(member => member.Bounds), capacityBytes, out var unionRect, out var frame) ||
-            !frame.TryGetByteCount(capacityBytes, out var length))
+            !frame.TryGetByteCount(capacityBytes, out length))
             return false;
-        var dc = CreateCompatibleDC(0);
-        if (dc == 0)
-            return false;
-        try
+        RegionRect Relative(WindowEnumerator.Rect rect) => new(rect.Left - unionRect.Left, rect.Top - unionRect.Top,
+            rect.Width, rect.Height);
+        var overlays = members.Where(member => member.Hwnd != hwnd).Select(member => member.Bounds).ToArray();
+        var regions = NormalizeRegions([Relative(mainRect), .. overlays.Select(Relative)]);
+        if (regions is null || !canvas.Ensure(frame.Width, frame.Height)) return false;
+
+        if (members.Count == 1 && members[0].Hwnd == hwnd)
         {
-            var header = new BitmapInfoHeader
-            {
-                Size = (uint)Marshal.SizeOf<BitmapInfoHeader>(), Width = frame.Width, Height = -frame.Height,
-                Planes = 1, BitCount = 32 // Top-down BI_RGB DIB (B, G, R, unused alpha).
-            };
-            var bitmap = CreateDIBSection(dc, ref header, 0, out var pixels, 0, 0);
-            if (bitmap == 0)
-                return false;
-            try
-            {
-                var old = SelectObject(dc, bitmap);
-                if (old == 0 || old == -1)
-                    return false;
-                try
-                {
-                    if (!PatBlt(dc, 0, 0, frame.Width, frame.Height, 0x00000042)) // BLACKNESS, for gaps between members.
-                        return false;
-                    foreach (var member in members)
-                        if (!Overlay(dc, unionRect, member.Hwnd, member.Bounds, window.Pid))
-                            return false;
-                    if (!WindowEnumerator.IsWindowAlive(hwnd, window.Pid)) return false;
-                    GdiFlush();
-                    if (scratch.Length < length)
-                        scratch = new byte[length];
-                    Marshal.Copy(pixels, scratch, 0, length);
-                    // BI_RGB does not define the fourth byte; expose opaque BGRA.
-                    for (var i = 3; i < length; i += 4)
-                        scratch[i] = 255;
-                    var overlays = members.Where(member => member.Hwnd != hwnd).Select(member => member.Bounds).ToArray();
-                    info = frame with { Caption = WindowCaptionResolver.Resolve(hwnd, window.Pid, mainRect, active, overlays) };
-                    return true;
-                }
-                finally { SelectObject(dc, old); }
-            }
-            finally { DeleteObject(bitmap); }
+            if (!PrintWindow(hwnd, canvas.Dc, RenderFullContent)) return false;
         }
-        finally { DeleteDC(dc); }
+        else
+        {
+            if (!PatBlt(canvas.Dc, 0, 0, frame.Width, frame.Height, 0x42)) return false; // BLACKNESS
+            foreach (var member in members)
+                if (!Overlay(canvas.Dc, unionRect, member.Hwnd, member.Bounds, window.Pid)) return false;
+        }
+        if (!GdiFlush() || !WindowEnumerator.IsWindowAlive(hwnd, window.Pid)) return false;
+        info = frame with { Regions = regions, Caption = WindowCaptionResolver.Resolve(hwnd, window.Pid, mainRect, active, overlays) };
+        return true;
     }
 
+    internal static RegionRect[]? NormalizeRegions(RegionRect[] regions)
+    {
+        if (regions.Length <= FrameInfo.MaxRegionRects) return regions;
+        var unique = regions.Distinct().ToArray();
+        var result = unique.Where((r, index) => index == 0 || !unique.Any(o => o != r &&
+            o.X <= r.X && o.Y <= r.Y && (long)o.X + o.Width >= (long)r.X + r.Width &&
+            (long)o.Y + o.Height >= (long)r.Y + r.Height)).ToArray();
+        return result.Length <= FrameInfo.MaxRegionRects ? result : null;
+    }
     internal static bool TryGetFrameLayout(WindowEnumerator.Rect mainRect, IEnumerable<WindowEnumerator.Rect> members,
         int capacity, out WindowEnumerator.Rect unionRect, out FrameInfo frame)
     {
@@ -90,36 +100,62 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture
         return frame.TryGetByteCount(capacity, out _);
     }
 
-    private static bool Overlay(nint canvas, WindowEnumerator.Rect unionRect, nint hwnd, WindowEnumerator.Rect rect, int pid)
+    private bool Overlay(nint canvas, WindowEnumerator.Rect unionRect, nint hwnd, WindowEnumerator.Rect rect, int pid)
     {
         if (!WindowEnumerator.IsWindowAlive(hwnd, pid) || !WindowEnumerator.TryGetVisibleBounds(hwnd, out var current) ||
             current.Left != rect.Left || current.Top != rect.Top || current.Right != rect.Right || current.Bottom != rect.Bottom)
             return false;
-        var dc = CreateCompatibleDC(0);
-        if (dc == 0) return false;
-        try
-        {
-            var header = new BitmapInfoHeader { Size = (uint)Marshal.SizeOf<BitmapInfoHeader>(),
-                Width = rect.Width, Height = -rect.Height, Planes = 1, BitCount = 32 };
-            var bitmap = CreateDIBSection(dc, ref header, 0, out _, 0, 0);
-            if (bitmap == 0) return false;
-            try
-            {
-                var old = SelectObject(dc, bitmap);
-                if (old == 0 || old == -1) return false;
-                try
-                {
-                    return PrintWindow(hwnd, dc, RenderFullContent) && WindowEnumerator.IsWindowAlive(hwnd, pid) &&
-                        BitBlt(canvas, rect.Left - unionRect.Left, rect.Top - unionRect.Top, rect.Width, rect.Height,
-                            dc, 0, 0, 0x00CC0020); // SRCCOPY
-                }
-                finally { SelectObject(dc, old); }
-            }
-            finally { DeleteObject(bitmap); }
-        }
-        finally { DeleteDC(dc); }
+        return overlay.Ensure(rect.Width, rect.Height) && PrintWindow(hwnd, overlay.Dc, RenderFullContent) &&
+            WindowEnumerator.IsWindowAlive(hwnd, pid) &&
+            BitBlt(canvas, rect.Left - unionRect.Left, rect.Top - unionRect.Top, rect.Width, rect.Height,
+                overlay.Dc, 0, 0, 0x00CC0020); // SRCCOPY
     }
 
+    private sealed class DibSurface : IDisposable
+    {
+        public nint Dc { get; private set; }
+        public nint Pixels { get; private set; }
+        private nint bitmap, original;
+        private int width, height;
+
+        public bool Ensure(int w, int h)
+        {
+            if (bitmap != 0 && width == w && height == h) return true;
+            if (Dc == 0) Dc = CreateCompatibleDC(0);
+            if (Dc == 0) return false;
+            var header = new BitmapInfoHeader
+            {
+                Size = (uint)Marshal.SizeOf<BitmapInfoHeader>(), Width = w, Height = -h, Planes = 1, BitCount = 32
+            };
+            var next = CreateDIBSection(Dc, ref header, 0, out var pixels, 0, 0);
+            if (next == 0) return false;
+            var previous = SelectObject(Dc, next);
+            if (previous == 0 || previous == -1)
+            {
+                DeleteObject(next);
+                return false;
+            }
+            if (bitmap == 0) original = previous;
+            else DeleteObject(bitmap);
+            bitmap = next;
+            Pixels = pixels;
+            width = w;
+            height = h;
+            return true;
+        }
+
+        public void Dispose()
+        {
+            if (Dc == 0) return;
+            if (bitmap != 0)
+            {
+                SelectObject(Dc, original);
+                DeleteObject(bitmap);
+            }
+            DeleteDC(Dc);
+            Dc = bitmap = Pixels = 0;
+        }
+    }
     [DllImport("gdi32.dll")] private static extern bool PatBlt(nint dc, int x, int y, int width, int height, uint operation);
     [DllImport("gdi32.dll")] private static extern bool BitBlt(nint dest, int x, int y, int width, int height,
         nint source, int sourceX, int sourceY, uint operation);

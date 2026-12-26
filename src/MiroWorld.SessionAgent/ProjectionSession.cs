@@ -8,35 +8,48 @@ internal sealed class ProjectionSession : IDisposable
 {
     private readonly IFrameTransport channel;
     private readonly CancellationTokenSource stop = new();
-    private readonly Task worker;
+    private readonly TaskCompletionSource finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public WindowInfo Window { get; }
     public StartProjectionResult Result { get; }
 
-    public ProjectionSession(WindowInfo window, SharedMemoryFrameChannel transport, IWindowFrameCapture capture)
+    public ProjectionSession(WindowInfo window, SharedMemoryFrameChannel transport, IWindowFrameCapture? capture)
     {
         Window = window;
         channel = transport;
         Result = new StartProjectionResult(window.Hwnd, transport.ChannelPath, transport.CapacityBytes);
-        worker = Task.Run(() => RunAsync(capture, stop.Token));
+        var worker = new Thread(() => Run(capture)) { IsBackground = true };
+        worker.Start();
     }
 
-    private async Task RunAsync(IWindowFrameCapture capture, CancellationToken token)
+    private void Run(IWindowFrameCapture? injected)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(67));
-        var scratch = Array.Empty<byte>();
+        using var owned = injected is null ? new PrintWindowFrameCapture() : null;
+        var capture = injected ?? owned!;
+        var token = stop.Token;
+        var unchanged = 0;
+        FrameWriteResult result = default;
+        bool Publish(FrameInfo info, ReadOnlySpan<byte> pixels)
+        {
+            if (token.IsCancellationRequested) return false;
+            result = channel.TryWriteChangedFrame(info, pixels);
+            return result != FrameWriteResult.Failed;
+        }
+        FrameConsumer consume = Publish;
         try
         {
             while (!token.IsCancellationRequested)
             {
-                if (capture.TryCapture(Window, Result.CapacityBytes, ref scratch, out var info) &&
-                    !token.IsCancellationRequested && info.TryGetByteCount(Result.CapacityBytes, out var length))
-                    channel.TryWriteFrame(info, scratch.AsSpan(0, length));
-                if (!await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
-                    break;
+                var start = Stopwatch.GetTimestamp();
+                result = FrameWriteResult.Failed;
+                capture.TryCapture(Window, Result.CapacityBytes, consume);
+                unchanged = result == FrameWriteResult.Unchanged ? Math.Min(unchanged + 1, 5) : 0;
+                var interval = unchanged >= 5 ? 67 : 33;
+                var delay = Math.Max(0, interval - (int)Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+                if (token.WaitHandle.WaitOne(delay)) break;
             }
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex) { Trace.TraceError("Projection {0} failed: {1}", Window.Hwnd, ex.Message); }
+        finally { finished.SetResult(); }
     }
 
     public void Dispose()
@@ -45,7 +58,7 @@ internal sealed class ProjectionSession : IDisposable
         // PrintWindow is synchronous and can stall in the target. Retire the mapping immediately;
         // a late capture cannot publish, and the worker tears down GDI resources when Windows returns.
         channel.Dispose();
-        _ = worker.ContinueWith(_ => stop.Dispose(), CancellationToken.None,
+        _ = finished.Task.ContinueWith(_ => stop.Dispose(), CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 }

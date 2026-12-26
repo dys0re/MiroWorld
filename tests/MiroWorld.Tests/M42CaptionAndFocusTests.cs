@@ -31,7 +31,7 @@ public sealed class M42CaptionAndFocusTests
         var path = Path.Combine(Path.GetDirectoryName(writer.ChannelPath)!, $"{Guid.NewGuid():N}.shm");
         using var file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite,
             FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.DeleteOnClose);
-        file.SetLength(8 + 2 * (48 + 8));
+        file.SetLength(8 + 2 * (304 + 8));
         file.Position = 4;
         file.Write(BitConverter.GetBytes(1));
         file.Flush();

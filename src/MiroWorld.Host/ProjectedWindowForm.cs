@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using MiroWorld.Core;
@@ -14,7 +15,7 @@ internal sealed class ProjectedWindowForm : Form
     private const int HtClient = 1, HtCaption = 2;
     private readonly string appId;
     private readonly IFrameTransport channel;
-    private readonly System.Windows.Forms.Timer refresh = new() { Interval = 67 };
+    private readonly System.Windows.Forms.Timer refresh = new() { Interval = 16 };
     private readonly TaskbarUnityBridge taskbar = new();
     private readonly ToolTip readOnlyTip = new() { IsBalloon = true, ShowAlways = true };
     private readonly HashSet<MouseButtons> heldButtons = [];
@@ -99,6 +100,7 @@ internal sealed class ProjectedWindowForm : Form
         ResizeEnd += (_, _) =>
         {
             inSizeMove = false;
+            ApplyFrameRegion();
             if (OwnerRole == OwnerRole.Human && WindowState == FormWindowState.Normal && ClientSize != resizeStart)
             {
                 frameBeforeResize = bitmap?.Size ?? Size.Empty;
@@ -124,7 +126,10 @@ internal sealed class ProjectedWindowForm : Form
 
     protected override void OnHandleCreated(EventArgs e)
     {
+        appliedRegions = null;
+        customRegion = false;
         base.OnHandleCreated(e);
+        ApplyFrameRegion();
         TaskbarUnityBridge.SetAppUserModelId(Handle, appId);
         // Windows 11 shell decorations; unsupported attributes safely return a failing HRESULT.
         DwmSetWindowAttribute(Handle, 34, 0xFFFFFFFEu, sizeof(uint)); // DWMWA_BORDER_COLOR / DWMWA_COLOR_NONE
@@ -382,7 +387,7 @@ internal sealed class ProjectedWindowForm : Form
         {
             case InputEventKind.MouseMove:
                 var now = Stopwatch.GetTimestamp();
-                if (Stopwatch.GetElapsedTime(lastMove, now) < TimeSpan.FromMilliseconds(30))
+                if (Stopwatch.GetElapsedTime(lastMove, now) < TimeSpan.FromMilliseconds(heldButtons.Count > 0 ? 16 : 30))
                     return;
                 lastMove = now;
                 break;
@@ -455,8 +460,13 @@ internal sealed class ProjectedWindowForm : Form
 
     internal void ReadFrame()
     {
-        if (channel.TryReadFrame(ref scratch, out var frame, ref sequence))
+        var updated = channel.TryReadFrame(ref scratch, out var frame, ref sequence);
+        if (updated)
+        {
             UpdateFrame(frame);
+            if (inSizeMove || WindowState != FormWindowState.Normal || pendingResize != 0)
+                ApplyFrameRegion();
+        }
         if (bitmap is null || inSizeMove || WindowState != FormWindowState.Normal)
             return;
         if (pendingResize != 0 && bitmap.Size == frameBeforeResize && frameAnchor == appliedAnchor &&
@@ -469,6 +479,11 @@ internal sealed class ProjectedWindowForm : Form
             var origin = Reanchor(Location, appliedAnchor, frameAnchor);
             if (SetWindowPos(Handle, 0, origin.X, origin.Y, bitmap.Width, bitmap.Height, 0x0004 | 0x0010 | 0x0200))
                 appliedAnchor = frameAnchor;
+            ApplyFrameRegion();
+        }
+        else if (updated || appliedRegions is null)
+        {
+            ApplyFrameRegion();
         }
     }
 
@@ -493,27 +508,118 @@ internal sealed class ProjectedWindowForm : Form
                     Marshal.Copy(scratch, row * frame.Stride, bits.Scan0 + row * bits.Stride, frame.Width * 4);
         }
         finally { bitmap.UnlockBits(bits); }
+        frameRegions = frame.Regions;
         caption = frame.Caption;
         frameAnchor = new Point(frame.AnchorOffsetX, frame.AnchorOffsetY);
         Invalidate();
     }
 
+    private RegionRect[]? frameRegions;
+    private Rectangle[]? appliedRegions;
+    private Size appliedSize;
+    private bool customRegion, applyingRegion;
+
+    internal static Rectangle[] ResolveDisplayRegions(Size clientSize, Size frameSize, RegionRect[]? regions)
+    {
+        if (regions is not { Length: > 0 } || frameSize.Width <= 0 || frameSize.Height <= 0)
+            return [new Rectangle(Point.Empty, clientSize)];
+        static int Scale(int edge, int client, int frame) => (int)(((long)edge * client + frame / 2) / frame);
+        var result = new Rectangle[regions.Length];
+        for (var i = 0; i < regions.Length; i++)
+        {
+            var r = regions[i];
+            result[i] = Rectangle.FromLTRB(Scale(r.X, clientSize.Width, frameSize.Width),
+                Scale(r.Y, clientSize.Height, frameSize.Height), Scale(r.X + r.Width, clientSize.Width, frameSize.Width),
+                Scale(r.Y + r.Height, clientSize.Height, frameSize.Height));
+        }
+        return result;
+    }
+
+    internal static bool IsFullRectangular(Size clientSize, Rectangle[] displayRegions) =>
+        displayRegions.Length == 0 || Array.Exists(displayRegions, r => r == new Rectangle(Point.Empty, clientSize));
+
+    protected override void OnSizeChanged(EventArgs e)
+    {
+        base.OnSizeChanged(e);
+        ApplyFrameRegion();
+    }
+
+    private void ApplyFrameRegion()
+    {
+        if (applyingRegion || disposed || !IsHandleCreated || bitmap is null || ClientSize.Width <= 0 || ClientSize.Height <= 0)
+            return;
+        var size = ClientSize;
+        var regions = ResolveDisplayRegions(size, bitmap.Size, frameRegions);
+        if (size == appliedSize && regions.AsSpan().SequenceEqual(appliedRegions)) return;
+        applyingRegion = true;
+        try
+        {
+            if (IsFullRectangular(size, regions))
+            {
+                if (customRegion && SetWindowRgn(Handle, 0, true) == 0) return;
+                customRegion = false;
+            }
+            else
+            {
+                if (!InstallRegion(regions)) return;
+                customRegion = true;
+            }
+            appliedSize = size;
+            appliedRegions = regions;
+        }
+        finally { applyingRegion = false; }
+    }
+
+    private bool InstallRegion(Rectangle[] regions)
+    {
+        var combined = CreateRectRgn(0, 0, 0, 0);
+        if (combined == 0) return false;
+        try
+        {
+            foreach (var rect in regions)
+            {
+                var member = CreateRectRgn(rect.Left, rect.Top, rect.Right, rect.Bottom);
+                if (member == 0) return false;
+                try { if (CombineRgn(combined, combined, member, 2) == 0) return false; } // RGN_OR
+                finally { DeleteObject(member); }
+            }
+            if (SetWindowRgn(Handle, combined, true) == 0) return false;
+            combined = 0; // Windows owns the region now.
+            return true;
+        }
+        finally { if (combined != 0) DeleteObject(combined); }
+    }
+
+    [DllImport("gdi32.dll")] private static extern nint CreateRectRgn(int left, int top, int right, int bottom);
+    [DllImport("gdi32.dll")] private static extern int CombineRgn(nint dest, nint first, nint second, int mode);
+    [DllImport("gdi32.dll")] private static extern bool DeleteObject(nint obj);
+    [DllImport("user32.dll")] private static extern int SetWindowRgn(nint hwnd, nint region, bool redraw);
+
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
         if (bitmap is { } frame)
-            e.Graphics.DrawImage(frame, ClientRectangle, 0, 0, frame.Width, frame.Height, GraphicsUnit.Pixel);
+        {
+            e.Graphics.CompositingMode = CompositingMode.SourceCopy;
+            if (ClientRectangle.Size == frame.Size)
+                e.Graphics.DrawImageUnscaled(frame, 0, 0);
+            else
+            {
+                e.Graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
+                e.Graphics.DrawImage(frame, ClientRectangle, 0, 0, frame.Width, frame.Height, GraphicsUnit.Pixel);
+            }
+            e.Graphics.CompositingMode = CompositingMode.SourceOver;
+        }
         else
             TextRenderer.DrawText(e.Graphics, "正在等待子会话窗口帧…", Font, ClientRectangle, Color.WhiteSmoke,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         if (OwnerRole == OwnerRole.Agent)
         {
-            var width = ClientSize.Width;
-            var height = ClientSize.Height;
-            e.Graphics.FillRectangle(Brushes.Cyan, 0, 0, width, 2);
-            e.Graphics.FillRectangle(Brushes.Cyan, 0, height - 2, width, 2);
-            e.Graphics.FillRectangle(Brushes.Cyan, 0, 0, 2, height);
-            e.Graphics.FillRectangle(Brushes.Cyan, width - 2, 0, 2, height);
+            var main = appliedRegions is { Length: > 0 } ? appliedRegions[0] : ClientRectangle;
+            e.Graphics.FillRectangle(Brushes.Cyan, main.Left, main.Top, main.Width, 2);
+            e.Graphics.FillRectangle(Brushes.Cyan, main.Left, main.Bottom - 2, main.Width, 2);
+            e.Graphics.FillRectangle(Brushes.Cyan, main.Left, main.Top, 2, main.Height);
+            e.Graphics.FillRectangle(Brushes.Cyan, main.Right - 2, main.Top, 2, main.Height);
         }
     }
 
