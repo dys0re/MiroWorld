@@ -7,8 +7,8 @@ namespace MiroWorld.Windows;
 public sealed unsafe class SharedMemoryFrameChannel : IFrameTransport
 {
     private const int PrefixBytes = 8; // Aligned uint sequence at file offset zero.
-    private const int FrameHeaderBytes = 48;
-    private const int Version = 2;
+    private const int FrameHeaderBytes = 304;
+    private const int Version = 3;
     public const int MaxCapacityBytes = 64 * 1024 * 1024;
     private readonly object gate = new();
     private readonly MemoryMappedFile mapping;
@@ -86,13 +86,27 @@ public sealed unsafe class SharedMemoryFrameChannel : IFrameTransport
         catch { file.Dispose(); throw; }
     }
 
-    public bool TryWriteFrame(FrameInfo info, ReadOnlySpan<byte> pixels)
+    public bool TryWriteFrame(FrameInfo info, ReadOnlySpan<byte> pixels) =>
+        Write(info, pixels, false) == FrameWriteResult.Published;
+
+    public FrameWriteResult TryWriteChangedFrame(FrameInfo info, ReadOnlySpan<byte> pixels) => Write(info, pixels, true);
+
+    private FrameWriteResult Write(FrameInfo info, ReadOnlySpan<byte> pixels, bool compare)
     {
         lock (gate)
         {
             if (!writer || address == null || !info.TryGetByteCount(CapacityBytes, out var length) || pixels.Length != length)
-                return false;
+                return FrameWriteResult.Failed;
             ref var sequence = ref *(int*)address;
+            if (compare && sequence != 0)
+            {
+                var current = Slot((uint)sequence);
+                if (TryReadHeader(current, out var previous) &&
+                    (previous with { TimestampTicks = info.TimestampTicks, Regions = info.Regions }) == info &&
+                    FrameInfo.RegionsEqual(previous.Regions, info.Regions) &&
+                    pixels.SequenceEqual(new ReadOnlySpan<byte>(current + FrameHeaderBytes, length)))
+                    return FrameWriteResult.Unchanged;
+            }
             // Full-fence the odd marker before touching the slot and the even marker after it.
             var stable = unchecked((uint)Interlocked.Increment(ref sequence) + 1);
             var slot = Slot(stable);
@@ -106,10 +120,27 @@ public sealed unsafe class SharedMemoryFrameChannel : IFrameTransport
             *(int*)(slot + 36) = info.Caption.Y;
             *(int*)(slot + 40) = info.Caption.Width;
             *(int*)(slot + 44) = info.Caption.Height;
+            *(int*)(slot + 12) = info.Regions?.Length ?? 0;
+            info.Regions.AsSpan().CopyTo(new Span<RegionRect>(slot + 48, FrameInfo.MaxRegionRects));
             pixels.CopyTo(new Span<byte>(slot + FrameHeaderBytes, length));
             Interlocked.Increment(ref sequence);
-            return true;
+            return FrameWriteResult.Published;
         }
+    }
+
+    private static bool TryReadHeader(byte* slot, out FrameInfo candidate)
+    {
+        var count = *(int*)(slot + 12);
+        if ((uint)count > FrameInfo.MaxRegionRects)
+        {
+            candidate = default;
+            return false;
+        }
+        candidate = new FrameInfo(*(int*)slot, *(int*)(slot + 4), *(int*)(slot + 8), *(long*)(slot + 16),
+            *(int*)(slot + 24), *(int*)(slot + 28),
+            new CaptionDragRect(*(int*)(slot + 32), *(int*)(slot + 36), *(int*)(slot + 40), *(int*)(slot + 44)),
+            count == 0 ? null : new ReadOnlySpan<RegionRect>(slot + 48, count).ToArray());
+        return true;
     }
 
     public bool TryReadFrame(ref byte[] scratch, out FrameInfo info, ref uint? lastSequence)
@@ -124,10 +155,7 @@ public sealed unsafe class SharedMemoryFrameChannel : IFrameTransport
             if ((before & 1) != 0 || lastSequence == before)
                 return false;
             var slot = Slot(before);
-            var candidate = new FrameInfo(*(int*)slot, *(int*)(slot + 4), *(int*)(slot + 8), *(long*)(slot + 16),
-                *(int*)(slot + 24), *(int*)(slot + 28),
-                new CaptionDragRect(*(int*)(slot + 32), *(int*)(slot + 36), *(int*)(slot + 40), *(int*)(slot + 44)));
-            if (!candidate.TryGetByteCount(CapacityBytes, out var length))
+            if (!TryReadHeader(slot, out var candidate) || !candidate.TryGetByteCount(CapacityBytes, out var length))
                 return false; // Also rejects the initial all-zero header.
             if (scratch.Length < length)
                 scratch = new byte[length];

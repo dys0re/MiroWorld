@@ -10,8 +10,8 @@ public static class WindowFramePng
     public static string Encode(FrameInfo frame, byte[] bgra)
     {
         if (!frame.TryGetByteCount(bgra.Length, out _))
-            throw new InvalidDataException("Invalid BGRA frame.");
-        using var bitmap = new Bitmap(frame.Width, frame.Height, PixelFormat.Format32bppArgb);
+            throw new InvalidDataException("Invalid BGRX frame.");
+        using var bitmap = new Bitmap(frame.Width, frame.Height, PixelFormat.Format32bppRgb);
         var bits = bitmap.LockBits(new Rectangle(0, 0, frame.Width, frame.Height), ImageLockMode.WriteOnly, bitmap.PixelFormat);
         try
         {
