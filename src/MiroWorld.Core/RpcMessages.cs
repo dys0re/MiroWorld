@@ -6,26 +6,6 @@ namespace MiroWorld.Core;
 
 public enum RpcAction { Handshake, Heartbeat, LaunchApp, Shutdown, ListWindows, StartProjection, StopProjection, SetWindowOwner, SetInputOwner, SendWindowInput, ResizeWindow, CaptureWindowPng, GetWindowIcon, LaunchTarget }
 
-public enum InputEventKind { MouseMove, MouseDown, MouseUp, MouseWheel, KeyDown, KeyUp, TextInput, Click, DoubleClick }
-public enum MouseButtonKind { Left, Right, Middle }
-
-public sealed record WindowInputEvent([property: JsonRequired] InputEventKind Kind, [property: JsonRequired] OwnerRole Actor,
-    double? NormX = null, double? NormY = null, int? X = null, int? Y = null, MouseButtonKind? Button = null,
-    int WheelDelta = 0, ushort VirtualKey = 0, string? Text = null)
-{
-    public bool IsValid() => Enum.IsDefined(Kind) && Enum.IsDefined(Actor) &&
-        (Button is null || Enum.IsDefined(Button.Value)) && (X is null) == (Y is null) &&
-        (NormX is null) == (NormY is null) &&
-        (NormX is null || double.IsFinite(NormX.Value) && double.IsFinite(NormY!.Value)) &&
-        (Kind switch
-        {
-            InputEventKind.KeyDown or InputEventKind.KeyUp => VirtualKey is > 0 and < 255,
-            InputEventKind.TextInput => Text is { Length: > 0 and <= 4096 },
-            InputEventKind.MouseWheel => WheelDelta != 0,
-            _ => true
-        });
-}
-
 public sealed record SendWindowInputResult(long Hwnd, bool Executed);
 public sealed record ResizeWindowResult(long Hwnd, int Width, int Height);
 public sealed record GetWindowIconResult(long Hwnd, string? IconPngBase64);
@@ -34,10 +14,10 @@ public sealed record CaptureWindowPngResult(long Hwnd, int Width, int Height, st
 
 public sealed record RpcRequest([property: JsonRequired] Guid Id,
     [property: JsonRequired] RpcAction Action, string? AppKey = null, long? Hwnd = null, OwnerRole? Owner = null, WindowInputEvent? Input = null, int? Width = null, int? Height = null, int? TargetPid = null, string? TargetPath = null,
-    string? TargetArguments = null, string? WorkingDirectory = null)
+    string? TargetArguments = null, string? WorkingDirectory = null, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] OwnerRole? Actor = null)
 {
-    public static RpcRequest Create(RpcAction action, string? appKey = null, long? hwnd = null, OwnerRole? owner = null, WindowInputEvent? input = null, int? width = null, int? height = null, int? targetPid = null) =>
-        new(Guid.NewGuid(), action, appKey, hwnd, owner, input, width, height, targetPid);
+    public static RpcRequest Create(RpcAction action, string? appKey = null, long? hwnd = null, OwnerRole? owner = null, WindowInputEvent? input = null, int? width = null, int? height = null, int? targetPid = null, OwnerRole? actor = null) =>
+        new(Guid.NewGuid(), action, appKey, hwnd, owner, input, width, height, targetPid, Actor: actor);
 
     public static RpcRequest CreateLaunchTarget(string targetPath, string? arguments = null, string? workingDirectory = null) =>
         new(Guid.NewGuid(), RpcAction.LaunchTarget, TargetPath: targetPath, TargetArguments: arguments, WorkingDirectory: workingDirectory);
@@ -79,7 +59,7 @@ public static class RpcMessages
     public const int MaxPayloadBytes = 1024 * 1024;
     // Base64 screenshots can be much larger than requests; keep the request limit unchanged.
     public const int MaxPngBytes = 16 * 1024 * 1024;
-    private static int PayloadLimit<T>() => typeof(T) == typeof(RpcResponse) ? MaxPngBytes * 2 : MaxPayloadBytes;
+    private static int PayloadLimit<T>() => typeof(T) == typeof(RpcResponse) ? MaxPngBytes * 2 : typeof(T) == typeof(McpBridgeResponse) ? McpBridgeProtocol.MaxResponseBytes : MaxPayloadBytes;
     internal static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
     {
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,

@@ -29,8 +29,17 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
         {
             case InputEventKind.KeyDown:
             case InputEventKind.KeyUp:
-                var extended = input.VirtualKey is >= 0x21 and <= 0x2E or 0x6F or 0x90 or 0xA3 or 0xA5 or 0x5B or 0x5C or 0x5D;
-                events.Add(Key(input.VirtualKey, 0, (extended ? ExtendedKey : 0) | (input.Kind == InputEventKind.KeyUp ? KeyUp : 0)));
+                events.Add(Key(input.VirtualKey, 0, KeyFlags(input.VirtualKey) | (input.Kind == InputEventKind.KeyUp ? KeyUp : 0)));
+                break;
+            case InputEventKind.KeyChord:
+                if ((input.Modifiers & KeyModifiers.Ctrl) != 0) events.Add(Key(0x11, 0, 0));
+                if ((input.Modifiers & KeyModifiers.Shift) != 0) events.Add(Key(0x10, 0, 0));
+                if ((input.Modifiers & KeyModifiers.Alt) != 0) events.Add(Key(0x12, 0, 0));
+                events.Add(Key(input.VirtualKey, 0, KeyFlags(input.VirtualKey)));
+                events.Add(Key(input.VirtualKey, 0, KeyFlags(input.VirtualKey) | KeyUp));
+                if ((input.Modifiers & KeyModifiers.Alt) != 0) events.Add(Key(0x12, 0, KeyUp));
+                if ((input.Modifiers & KeyModifiers.Shift) != 0) events.Add(Key(0x10, 0, KeyUp));
+                if ((input.Modifiers & KeyModifiers.Ctrl) != 0) events.Add(Key(0x11, 0, KeyUp));
                 break;
             case InputEventKind.TextInput:
                 foreach (var codeUnit in input.Text!)
@@ -173,6 +182,9 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
         return WindowFamilyResolver.IsLiveFamilyMember(hwnd, pid, foreground) &&
             GetForegroundWindow() == foreground;
     }
+
+    private static uint KeyFlags(ushort key) =>
+        key is >= 0x21 and <= 0x2E or 0x6F or 0x90 or 0xA3 or 0xA5 or 0x5B or 0x5C or 0x5D ? ExtendedKey : 0;
 
     internal static bool CanInitiateActivation(InputEventKind kind) =>
         kind is InputEventKind.MouseDown or InputEventKind.Click or InputEventKind.DoubleClick;

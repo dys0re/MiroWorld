@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Text.Json;
 using MiroWorld.Core;
 using MiroWorld.Windows;
 
@@ -26,6 +27,9 @@ internal sealed partial class MainForm
     private Rectangle? consoleBounds;
     private bool consoleWasMaximized;
     private CuaHttpServer? cua;
+    private CuaCommandService? cuaCommands;
+    private McpPipeServer? mcpPipe;
+    private static string McpExePath => Path.Combine(AppContext.BaseDirectory, "MiroWorld.Mcp.exe");
 
     private void StartUnityServices()
     {
@@ -40,6 +44,7 @@ internal sealed partial class MainForm
         trayMenu.Opening += (_, _) => UpdateExplorerContextMenuLabel();
         UpdateExplorerContextMenuLabel();
         contextMenuButton.Click += (_, _) => ToggleExplorerContextMenu();
+        StartMcp(trayMenu);
         trayMenu.Items.Add("Exit", null, (_, _) => Close());
         trayIcon = new NotifyIcon { Icon = SystemIcons.Application, Text = "MiroWorld Unity", ContextMenuStrip = trayMenu, Visible = true };
         trayIcon.DoubleClick += (_, _) => ShowConsole();
@@ -52,6 +57,46 @@ internal sealed partial class MainForm
         });
         StartCua();
         UpdateUi();
+    }
+
+    private void StartMcp(ContextMenuStrip menu)
+    {
+        var commands = new CuaCommandService((generation, request, token) => InvokeAsync(async ct =>
+        {
+            ct.ThrowIfCancellationRequested();
+            if (updating)
+                return RpcResponse.Reject(request.Id, "HOST_UPDATING: MiroWorld is preparing an update.");
+            if (mcpPipe?.Enabled != true)
+                return RpcResponse.Reject(request.Id, "MCP_DISABLED: Enable MCP access in the MiroWorld tray menu.");
+            if (agentConnection is not { } rpc || !cuaCommands!.IsCurrentGeneration(generation))
+                return RpcResponse.Reject(request.Id, "SESSION_NOT_READY: Connect to the child session first.");
+            return await SendAgentAsync(rpc, request, ct);
+        }, token));
+        cuaCommands = commands;
+        try { mcpPipe = new McpPipeServer(parentSession, commands); }
+        catch (Exception ex) when (IsOperational(ex)) { Log($"MCP listener could not start: {ex.Message}"); }
+
+        var agentMenu = new ToolStripMenuItem("AI Agent 接入");
+        var toggle = new ToolStripMenuItem("启用 MCP 接入")
+        {
+            CheckOnClick = true, Checked = mcpPipe?.Enabled == true, Enabled = mcpPipe is not null
+        };
+        toggle.CheckedChanged += (_, _) =>
+        {
+            if (mcpPipe is { } server) server.Enabled = toggle.Checked;
+            if (!toggle.Checked) commands.InvalidateAll();
+        };
+        agentMenu.DropDownItems.Add(toggle);
+        AddCopy("复制 Codex 配置（TOML）", () => $"[mcp_servers.miroworld]\ncommand = '{McpExePath}'\nargs = []");
+        AddCopy("复制 Codex CLI 命令", () => $"codex mcp add miroworld -- \"{McpExePath}\"");
+        AddCopy("复制 MCP JSON 配置（Claude / Cursor / DeepSeek）", () => JsonSerializer.Serialize(new
+        {
+            mcpServers = new { miroworld = new { command = McpExePath, args = Array.Empty<string>() } }
+        }));
+        menu.Items.Add(agentMenu);
+
+        void AddCopy(string label, Func<string> text) => agentMenu.DropDownItems.Add(label, null, async (_, _) =>
+            await RunUiAsync(() => { Clipboard.SetText(text()); return Task.CompletedTask; }));
     }
 
     private void StartCua()
@@ -100,6 +145,8 @@ internal sealed partial class MainForm
 
     private void StopUnityServices()
     {
+        mcpPipe?.Dispose();
+        cuaCommands?.InvalidateAll();
         cua?.Dispose();
         trayIcon?.Dispose();
         trayMenu?.Dispose();
@@ -107,6 +154,7 @@ internal sealed partial class MainForm
 
     private void ResetAgentConnection()
     {
+        cuaCommands?.InvalidateAll();
         keepAlive.Stop();
         var rpc = agentConnection;
         agentConnection = null;

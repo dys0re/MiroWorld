@@ -40,7 +40,7 @@ try {
     if ($NuGetSource) {
         $publishOptions += "-p:RestoreSources=$NuGetSource"
     }
-    foreach ($project in @('MiroWorld.Host', 'MiroWorld.SessionAgent')) {
+    foreach ($project in @('MiroWorld.Host', 'MiroWorld.SessionAgent', 'MiroWorld.Mcp')) {
         $publishDir = Join-Path $stage $project
         Invoke-DotNet (@('publish', "src\$project\$project.csproj", '-o', $publishDir) + $publishOptions)
         Get-ChildItem -LiteralPath $publishDir -Force | ForEach-Object {
@@ -51,6 +51,7 @@ try {
     $required = @(
         'MiroWorld.Host.exe', 'MiroWorld.Host.dll', 'MiroWorld.Host.deps.json', 'MiroWorld.Host.runtimeconfig.json',
         'MiroWorld.SessionAgent.exe', 'MiroWorld.SessionAgent.dll', 'MiroWorld.SessionAgent.deps.json', 'MiroWorld.SessionAgent.runtimeconfig.json',
+        'MiroWorld.Mcp.exe', 'MiroWorld.Mcp.dll', 'MiroWorld.Mcp.deps.json', 'MiroWorld.Mcp.runtimeconfig.json',
         'MiroWorld.Core.dll', 'MiroWorld.Windows.dll'
     )
     foreach ($name in $required) {

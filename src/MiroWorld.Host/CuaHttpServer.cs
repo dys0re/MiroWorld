@@ -115,7 +115,7 @@ public sealed class CuaHttpServer : IDisposable
                 return;
             }
             if (operation == "screenshot")
-                command = RpcRequest.Create(RpcAction.CaptureWindowPng, hwnd: hwnd);
+                command = RpcRequest.Create(RpcAction.CaptureWindowPng, hwnd: hwnd, actor: OwnerRole.Agent);
             else
             {
                 var input = await ReadActionAsync(request, token).ConfigureAwait(false);

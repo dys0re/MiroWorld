@@ -84,6 +84,11 @@ public sealed class CuaHttpServerTests
                     Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
                     Assert.Contains("CONFLICT:", await conflict.Content.ReadAsStringAsync(budget.Token));
                 }
+                using (var conflict = await http.GetAsync("windows/42/screenshot", budget.Token))
+                {
+                    Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+                    Assert.Contains("CONFLICT:", await conflict.Content.ReadAsStringAsync(budget.Token));
+                }
                 Assert.Equal(3, injector.Inputs.Count);
 
                 async Task<HttpResponseMessage> Action(string body, long hwnd = 42)
