@@ -21,12 +21,32 @@ internal static class WindowFamilyResolver
     internal static bool IsInputTargetEligible(InputEventKind kind, bool isForegroundInFamily, bool hasFamilyMenuOrCapture) =>
         isForegroundInFamily || (AllowsMenuOrCapture(kind) && hasFamilyMenuOrCapture);
 
-    internal static bool HasFamilyMenuOrCapture(nint root, int pid, out bool inMenuOrCapture)
+    internal static bool TryGetFamilyMovingWindow(nint root, int pid, IReadOnlyList<nint> family, out nint moving)
+    {
+        moving = 0;
+        foreach (var tid in FamilyThreads(root, pid, family))
+        {
+            if (TryInfo(tid, out var info) && (info.Flags & 0x0002) != 0 && info.MoveSize != 0 &&
+                family.Contains(GetAncestor(info.MoveSize, 2)))
+            {
+                moving = info.MoveSize;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static IEnumerable<uint> FamilyThreads(nint root, int pid, IReadOnlyList<nint> family) =>
+        family.Append(root).Select(hwnd =>
+        {
+            var tid = GetWindowThreadProcessId(hwnd, out var actual);
+            return actual == pid ? tid : 0;
+        }).Distinct();
+
+    internal static bool HasFamilyMenuOrCapture(nint root, int pid, IReadOnlyList<nint> family, out bool inMenuOrCapture)
     {
         inMenuOrCapture = false;
-        var family = Resolve(root, pid);
-        var threads = family.Append(root).Select(hwnd => GetWindowThreadProcessId(hwnd, out _)).Distinct();
-        foreach (var tid in threads)
+        foreach (var tid in FamilyThreads(root, pid, family))
         {
             if (!TryInfo(tid, out var info) || ((info.Flags & MenuFlags) == 0 && info.Capture == 0)) continue;
             inMenuOrCapture = true;

@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using MiroWorld.Core;
 
@@ -21,7 +20,8 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
     {
         if (!input.IsValid())
             return Fail("Invalid input event.", out error);
-        if (!TryPrepare(window, CanInitiateActivation(input.Kind), out var hwnd, out error, input.Kind))
+        IReadOnlyList<nint>? family = null;
+        if (!TryPrepare(window, CanInitiateActivation(input.Kind), out var hwnd, out error, input.Kind, ref family))
             return false;
 
         List<NativeInput> events = [];
@@ -52,7 +52,7 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
                 var point = new Point { X = (int)x, Y = (int)y };
                 var hit = WindowFromPoint(point);
                 if (hit == 0 || !WindowEnumerator.IsSameProcess(hit, window.Pid) ||
-                    !WindowFamilyResolver.Resolve(hwnd, window.Pid).Contains(GetAncestor(hit, 2)))
+                    !(family ??= WindowFamilyResolver.Resolve(hwnd, window.Pid)).Contains(GetAncestor(hit, 2)))
                     return Fail("The target point is not on the visible target window.", out error);
                 if (!SetCursorPos(point.X, point.Y))
                     return Fail($"SetCursorPos failed (Win32 {Marshal.GetLastWin32Error()}).", out error);
@@ -61,7 +61,7 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
                 break;
         }
         var batch = events.ToArray();
-        if (!IsTargetEligible(hwnd, window.Pid, input.Kind, out _))
+        if (!IsTargetEligible(hwnd, window.Pid, input.Kind, ref family, out _))
             return Fail("Target foreground changed before input could be sent.", out error);
         return SendInput((uint)batch.Length, batch, Marshal.SizeOf<NativeInput>()) == batch.Length
             || Fail($"SendInput did not insert the full batch (Win32 {Marshal.GetLastWin32Error()}).", out error);
@@ -77,23 +77,26 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
             || Fail($"SetWindowPos failed (Win32 {Marshal.GetLastWin32Error()}).", out error);
     }
 
-    private bool TryPrepare(WindowInfo window, bool allowActivation, out nint hwnd, out string error, InputEventKind? kind = null)
+    private bool TryPrepare(WindowInfo window, bool allowActivation, out nint hwnd, out string error)
+    {
+        IReadOnlyList<nint>? family = null;
+        return TryPrepare(window, allowActivation, out hwnd, out error, null, ref family);
+    }
+
+    internal static bool IsProcessInSession(int pid, int session) => pid > 0 &&
+        ProcessIdToSessionId((uint)pid, out var targetSession) && targetSession == session;
+
+    [DllImport("kernel32.dll")] private static extern bool ProcessIdToSessionId(uint pid, out uint session);
+
+    private bool TryPrepare(WindowInfo window, bool allowActivation, out nint hwnd, out string error, InputEventKind? kind, ref IReadOnlyList<nint>? family)
     {
         hwnd = (nint)window.Hwnd;
         if (parentSessionId <= 0 || sessionId <= 0 || sessionId == parentSessionId || sessionId == WTSGetActiveConsoleSessionId())
             return Fail("Native input is restricted to the child session.", out error);
-        try
-        {
-            using var target = Process.GetProcessById(window.Pid);
-            if (target.SessionId != sessionId || !WindowEnumerator.IsSameProcess(hwnd, window.Pid))
-                return Fail("Target window identity changed.", out error);
-        }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
-        {
-            return Fail("Could not verify target window identity.", out error);
-        }
+        if (!IsProcessInSession(window.Pid, sessionId) || !WindowEnumerator.IsSameProcess(hwnd, window.Pid))
+            return Fail("Target window identity changed.", out error);
         error = string.Empty;
-        if (IsTargetEligible(hwnd, window.Pid, kind, out var inMenuOrCapture))
+        if (IsTargetEligible(hwnd, window.Pid, kind, ref family, out var inMenuOrCapture))
             return true;
         if (!allowActivation || inMenuOrCapture)
             return Fail("Target window family is not foreground.", out error);
@@ -122,29 +125,29 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
             if (attachedForeground)
                 AttachThreadInput(curTid, fgTid, false);
         }
-        if (!IsFamilyForeground(hwnd, window.Pid))
+        if (!IsFamilyForeground(hwnd, window.Pid, ref family))
             return Fail("Could not activate the target window: it is not the verified foreground window.", out error);
         error = string.Empty;
         return true;
     }
 
-    private static bool IsTargetEligible(nint hwnd, int pid, InputEventKind? kind, out bool inMenuOrCapture)
+    private static bool IsTargetEligible(nint hwnd, int pid, InputEventKind? kind, ref IReadOnlyList<nint>? family, out bool inMenuOrCapture)
     {
         inMenuOrCapture = false;
-        var foreground = IsFamilyForeground(hwnd, pid);
+        var foreground = IsFamilyForeground(hwnd, pid, ref family);
         var hasMenuOrCapture = !foreground && (kind is null || WindowFamilyResolver.AllowsMenuOrCapture(kind.Value)) &&
-            WindowFamilyResolver.HasFamilyMenuOrCapture(hwnd, pid, out inMenuOrCapture);
+            WindowFamilyResolver.HasFamilyMenuOrCapture(hwnd, pid, family ??= WindowFamilyResolver.Resolve(hwnd, pid), out inMenuOrCapture);
         return kind is { } inputKind
             ? WindowFamilyResolver.IsInputTargetEligible(inputKind, foreground, hasMenuOrCapture)
             : foreground || hasMenuOrCapture;
     }
 
-    private static bool IsFamilyForeground(nint hwnd, int pid)
+    private static bool IsFamilyForeground(nint hwnd, int pid, ref IReadOnlyList<nint>? family)
     {
         if (!WindowEnumerator.IsWindowAlive(hwnd, pid))
             return false;
         var foreground = GetForegroundWindow();
-        return foreground == hwnd || (WindowFamilyResolver.Resolve(hwnd, pid).Contains(foreground) &&
+        return foreground == hwnd || ((family ??= WindowFamilyResolver.Resolve(hwnd, pid)).Contains(foreground) &&
             GetForegroundWindow() == foreground);
     }
 

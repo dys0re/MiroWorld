@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using MiroWorld.Core;
@@ -51,6 +51,9 @@ public sealed class WindowEnumerator
             (DwmGetWindowAttribute(hwnd, 14, out var cloaked, sizeof(int)) != 0 || cloaked == 0) &&
             GetWindowRect(hwnd, out bounds) && bounds.Width > 0 && bounds.Height > 0;
     }
+
+    public static bool IsWindowVisibleWithBounds(nint hwnd, int pid) =>
+        IsWindowAlive(hwnd, pid) && TryGetVisibleBounds(hwnd, out _);
 
     public static bool IsWindowAlive(nint hwnd, int expectedPid) => IsWindow(hwnd) && IsSameProcess(hwnd, expectedPid);
 
