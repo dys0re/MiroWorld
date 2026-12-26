@@ -58,7 +58,7 @@ public sealed record HandshakeResult([property: JsonRequired] int Pid, [property
     [property: JsonRequired] string UserSid, [property: JsonRequired] string Version);
 public sealed record HeartbeatResult([property: JsonRequired] DateTimeOffset TimestampUtc, [property: JsonRequired] int SessionId);
 public sealed record LaunchAppResult([property: JsonRequired] int Pid);
-public sealed record LaunchTargetResult(int? Pid, string TargetPath);
+public sealed record LaunchTargetResult(int? Pid, string TargetPath, bool UsedIsolatedProfile = false);
 public sealed record ShutdownResult([property: JsonRequired] bool Accepted);
 
 public sealed record WindowInfo([property: JsonRequired] long Hwnd, [property: JsonRequired] string Title,

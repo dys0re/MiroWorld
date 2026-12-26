@@ -97,10 +97,12 @@ internal sealed partial class MainForm
                 var beforeHwnds = (await ListWindowsAsync(token)).Select(window => window.Hwnd).ToHashSet();
                 var launched = (await SendAgentAsync(rpc, RpcRequest.CreateLaunchTarget(targetPath), token)).ReadResult<LaunchTargetResult>();
                 var filename = Path.GetFileName(launched.TargetPath);
+                var isolationNote = launched.UsedIsolatedProfile ? "（主桌面已运行，已自动启用独立 Agent 配置文件）" : "";
+                var openedStatus = $"已在 Agent 工作区打开 {filename}{isolationNote}";
                 WindowInfo? matched = null;
                 using (var poll = CancellationTokenSource.CreateLinkedTokenSource(token))
                 {
-                    poll.CancelAfter(TimeSpan.FromSeconds(12));
+                    poll.CancelAfter(TimeSpan.FromSeconds(20));
                     using var interval = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
                     try
                     {
@@ -117,16 +119,16 @@ internal sealed partial class MainForm
                 token.ThrowIfCancellationRequested();
                 if (matched is null)
                 {
-                    ReportOpenStatus($"已在 Agent 工作区打开 {filename}，但未找到可投影的窗口。", ToolTipIcon.Warning);
+                    ReportOpenStatus($"{openedStatus}，但未找到可投影的窗口。", ToolTipIcon.Warning);
                     return;
                 }
                 if (agentConnection != rpc)
                     throw new InvalidOperationException("Agent 连接已断开。");
                 await OpenProjectionAsync(matched);
                 if (projections.ContainsKey(matched.Hwnd))
-                    ReportOpenStatus($"已在 Agent 工作区打开 {filename}");
+                    ReportOpenStatus(openedStatus);
                 else
-                    ReportOpenStatus($"已在 Agent 工作区打开 {filename}，但窗口已不可用。", ToolTipIcon.Warning);
+                    ReportOpenStatus($"{openedStatus}，但窗口已不可用。", ToolTipIcon.Warning);
             }
             finally { launchGate.Release(); }
         }
