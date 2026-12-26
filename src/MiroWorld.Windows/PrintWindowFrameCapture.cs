@@ -53,6 +53,22 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IDisposable
     private bool TryRender(WindowInfo window, int capacityBytes, out FrameInfo info, out int length)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
+        try
+        {
+            return RenderFamily(window, capacityBytes, out info, out length);
+        }
+        finally
+        {
+            // Overflow DIBs are frame-local; retain the root and at most 31 other members.
+            const int cacheLimit = 32;
+            if (surfaces.Count > cacheLimit)
+                foreach (var member in surfaces.Keys.Where(h => h != (nint)window.Hwnd).Skip(cacheLimit - 1).ToArray())
+                    Evict(member);
+        }
+    }
+
+    private bool RenderFamily(WindowInfo window, int capacityBytes, out FrameInfo info, out int length)
+    {
         info = default;
         length = 0;
         var hwnd = (nint)window.Hwnd;
@@ -60,7 +76,7 @@ public sealed class PrintWindowFrameCapture : IWindowFrameCapture, IDisposable
         foreach (var (member, entry) in surfaces)
             if (!family.Contains(member) || entry.Pid != window.Pid || !WindowEnumerator.IsWindowAlive(member, window.Pid))
                 Evict(member);
-        if (!family.Contains(hwnd) || family.Count > FrameInfo.MaxRegionRects) return false;
+        if (!family.Contains(hwnd)) return false;
 
         var members = new List<(nint Hwnd, WindowEnumerator.Rect Bounds)>(family.Count);
         bool Sample(nint member, out WindowEnumerator.Rect bounds)

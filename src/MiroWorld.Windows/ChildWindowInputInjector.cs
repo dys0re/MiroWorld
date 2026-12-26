@@ -52,7 +52,7 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
                 var point = new Point { X = (int)x, Y = (int)y };
                 var hit = WindowFromPoint(point);
                 if (hit == 0 || !WindowEnumerator.IsSameProcess(hit, window.Pid) ||
-                    !(family ??= WindowFamilyResolver.Resolve(hwnd, window.Pid)).Contains(GetAncestor(hit, 2)))
+                    !WindowFamilyResolver.IsLiveFamilyMember(hwnd, window.Pid, GetAncestor(hit, 2)))
                     return Fail("The target point is not on the visible target window.", out error);
                 if (!SetCursorPos(point.X, point.Y))
                     return Fail($"SetCursorPos failed (Win32 {Marshal.GetLastWin32Error()}).", out error);
@@ -125,7 +125,7 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
             if (attachedForeground)
                 AttachThreadInput(curTid, fgTid, false);
         }
-        if (!IsFamilyForeground(hwnd, window.Pid, ref family))
+        if (!IsFamilyForeground(hwnd, window.Pid))
             return Fail("Could not activate the target window: it is not the verified foreground window.", out error);
         error = string.Empty;
         return true;
@@ -134,7 +134,7 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
     private static bool IsTargetEligible(nint hwnd, int pid, InputEventKind? kind, ref IReadOnlyList<nint>? family, out bool inMenuOrCapture)
     {
         inMenuOrCapture = false;
-        var foreground = IsFamilyForeground(hwnd, pid, ref family);
+        var foreground = IsFamilyForeground(hwnd, pid);
         var hasMenuOrCapture = !foreground && (kind is null || WindowFamilyResolver.AllowsMenuOrCapture(kind.Value)) &&
             WindowFamilyResolver.HasFamilyMenuOrCapture(hwnd, pid, family ??= WindowFamilyResolver.Resolve(hwnd, pid), out inMenuOrCapture);
         return kind is { } inputKind
@@ -142,13 +142,13 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
             : foreground || hasMenuOrCapture;
     }
 
-    private static bool IsFamilyForeground(nint hwnd, int pid, ref IReadOnlyList<nint>? family)
+    private static bool IsFamilyForeground(nint hwnd, int pid)
     {
         if (!WindowEnumerator.IsWindowAlive(hwnd, pid))
             return false;
         var foreground = GetForegroundWindow();
-        return foreground == hwnd || ((family ??= WindowFamilyResolver.Resolve(hwnd, pid)).Contains(foreground) &&
-            GetForegroundWindow() == foreground);
+        return WindowFamilyResolver.IsLiveFamilyMember(hwnd, pid, foreground) &&
+            GetForegroundWindow() == foreground;
     }
 
     internal static bool CanInitiateActivation(InputEventKind kind) =>
