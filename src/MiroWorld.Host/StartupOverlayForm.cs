@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Drawing.Drawing2D;
 
 namespace MiroWorld.Host;
@@ -7,8 +7,8 @@ internal sealed class StartupOverlayForm : Form
 {
     private const int WsExNoActivate = 0x08000000;
     private const int WsExToolWindow = 0x00000080;
-    private static readonly Color Cyan = Color.FromArgb(56, 189, 248);
-    private static readonly Color Violet = Color.FromArgb(139, 92, 246);
+    private const int CornerRadius = 20;
+    private readonly Image? brandImage = MaterialTheme.LoadBrandIcon();
     private readonly Font titleFont = new("Segoe UI Semibold", 10.5f);
     private readonly Font statusFont = new("Segoe UI", 9.5f);
     private readonly System.Windows.Forms.Timer animation = new() { Interval = 30 };
@@ -23,8 +23,8 @@ internal sealed class StartupOverlayForm : Form
         ShowInTaskbar = false;
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
-        Size = new Size(340, 84);
-        BackColor = Color.FromArgb(18, 22, 34);
+        ClientSize = new Size(360, 92);
+        BackColor = MaterialTheme.SurfaceContainerHigh;
         DoubleBuffered = true;
         var area = Screen.PrimaryScreen?.WorkingArea ?? SystemInformation.WorkingArea;
         Location = new Point(area.Right - Width - 24, area.Bottom - Height - 24);
@@ -43,6 +43,19 @@ internal sealed class StartupOverlayForm : Form
         }
     }
 
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        MaterialTheme.SetWindowAttribute(Handle, 33, 2); // DWMWA_WINDOW_CORNER_PREFERENCE: DWMWCP_ROUND
+    }
+
+    protected override void OnSizeChanged(EventArgs e)
+    {
+        base.OnSizeChanged(e);
+        using var outline = MaterialTheme.CreateRoundedRectPath(ClientRectangle, CornerRadius);
+        Region = new Region(outline);
+    }
+
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
@@ -58,33 +71,47 @@ internal sealed class StartupOverlayForm : Form
         Invalidate();
     }
 
-    private Rectangle ProgressBounds => new(1, ClientSize.Height - 4, ClientSize.Width - 2, 3);
+    private Rectangle ProgressBounds => new(16, ClientSize.Height - 16, ClientSize.Width - 32, 4);
 
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
         var graphics = e.Graphics;
-        var accent = new Rectangle(1, 1, ClientSize.Width - 2, 3);
-        using var border = new Pen(Color.FromArgb(42, 51, 71));
-        using var gradient = new LinearGradientBrush(accent, Cyan, Violet, LinearGradientMode.Horizontal);
-        graphics.DrawRectangle(border, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
-        graphics.FillRectangle(gradient, accent);
+        MaterialTheme.PaintRoundedSurface(graphics, MaterialTheme.StrokeBounds(ClientSize), CornerRadius,
+            MaterialTheme.SurfaceContainerHigh, MaterialTheme.OutlineVariant);
 
+        if (brandImage is not null)
+        {
+            graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            graphics.DrawImage(brandImage, new Rectangle(16, 17, 36, 36));
+        }
+        var textLeft = brandImage is null ? 16 : 64;
+        var textWidth = Math.Max(0, ClientSize.Width - textLeft - 16);
         const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
-            TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
-        TextRenderer.DrawText(graphics, "MiroWorld", titleFont, new Rectangle(16, 14, ClientSize.Width - 32, 24),
-            Color.FromArgb(248, 250, 252), flags);
-        TextRenderer.DrawText(graphics, status, statusFont, new Rectangle(16, 42, ClientSize.Width - 32, 23),
-            Color.FromArgb(148, 163, 184), flags);
+            TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix |
+            TextFormatFlags.PreserveGraphicsClipping;
+        TextRenderer.DrawText(graphics, "MiroWorld", titleFont, new Rectangle(textLeft, 13, textWidth, 23),
+            MaterialTheme.OnSurface, flags);
+        TextRenderer.DrawText(graphics, status, statusFont, new Rectangle(textLeft, 36, textWidth, 21),
+            MaterialTheme.OnSurfaceVariant, flags);
 
         var track = ProgressBounds;
-        using var trackBrush = new SolidBrush(Color.FromArgb(42, 51, 71));
-        graphics.FillRectangle(trackBrush, track);
-        var segmentWidth = track.Width / 3;
-        var x = track.Left - segmentWidth + (int)((track.Width + segmentWidth) * (elapsed.Elapsed.TotalMilliseconds % 1400 / 1400));
-        var segment = new Rectangle(x, track.Top, segmentWidth, track.Height);
-        using var progress = new LinearGradientBrush(segment, Cyan, Violet, LinearGradientMode.Horizontal);
-        graphics.FillRectangle(progress, Rectangle.Intersect(track, segment));
+        MaterialTheme.PaintRoundedSurface(graphics, track, 2, MaterialTheme.SurfaceContainerHighest, null);
+        if (track.Width <= 0)
+            return;
+
+        var segmentWidth = track.Width / 3f;
+        var phase = (float)(elapsed.Elapsed.TotalMilliseconds % 1400 / 1400);
+        var x = track.Left - segmentWidth + (track.Width + segmentWidth) * phase;
+        var segment = new RectangleF(x, track.Top, segmentWidth, track.Height);
+        var visibleSegment = RectangleF.Intersect(track, segment);
+        if (visibleSegment.Width <= 0)
+            return;
+
+        using var indicator = MaterialTheme.CreateRoundedRectPath(visibleSegment, 2);
+        using var gradient = new LinearGradientBrush(segment, MaterialTheme.Primary,
+            MaterialTheme.StatusConnecting, LinearGradientMode.Horizontal);
+        graphics.FillPath(gradient, indicator);
     }
 
     protected override void Dispose(bool disposing)
@@ -92,6 +119,7 @@ internal sealed class StartupOverlayForm : Form
         if (disposing && !IsDisposed)
         {
             animation.Dispose();
+            brandImage?.Dispose();
             titleFont.Dispose();
             statusFont.Dispose();
         }

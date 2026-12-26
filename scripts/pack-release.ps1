@@ -53,7 +53,7 @@ try {
         'MiroWorld.SessionAgent.exe', 'MiroWorld.SessionAgent.dll', 'MiroWorld.SessionAgent.deps.json', 'MiroWorld.SessionAgent.runtimeconfig.json',
         'MiroWorld.Mcp.exe', 'MiroWorld.Mcp.dll', 'MiroWorld.Mcp.deps.json', 'MiroWorld.Mcp.runtimeconfig.json',
         'MiroWorld.Core.dll', 'MiroWorld.Windows.dll',
-        'assets\miroworld.ico', 'assets\miroworld-hero.png'
+        'assets\miroworld.ico', 'assets\miroworld-icon.png'
     )
     foreach ($name in $required) {
         if (-not (Test-Path -LiteralPath (Join-Path $stageApp $name) -PathType Leaf)) {

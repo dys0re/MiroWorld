@@ -9,7 +9,7 @@ internal sealed partial class MainForm
 {
     private const string RegisterExplorerLabel = "注册右键菜单（为 Agent 打开）";
     private const string UnregisterExplorerLabel = "卸载右键菜单（为 Agent 打开）";
-    private readonly Button contextMenuButton = new() { Text = RegisterExplorerLabel, AutoSize = true };
+    private readonly MaterialButton contextMenuButton = new() { Text = RegisterExplorerLabel };
     private ToolStripMenuItem? contextMenuItem;
     private readonly SemaphoreSlim launchGate = new(1, 1);
     private bool launchInProgress;

@@ -10,7 +10,7 @@ internal sealed partial class MainForm
 {
     private static readonly TimeSpan RpcTimeout = TimeSpan.FromSeconds(6);
     private readonly System.Windows.Forms.Timer keepAlive = new() { Interval = 2500 };
-    private readonly Button taskViewButton = new() { Text = "任务视图", AutoSize = true };
+    private readonly MaterialButton taskViewButton = new() { Variant = MaterialButtonVariant.FilledTonal, Text = "任务视图" };
     private readonly Dictionary<long, ProjectedWindowForm> projections = new();
     private readonly WindowEnumerator windowEnumerator = new();
     private NamedPipeRpcConnection? agentConnection;
@@ -20,9 +20,9 @@ internal sealed partial class MainForm
     private bool m2Busy;
     private long? lastInputRejection;
     private long? lastResizeRejection;
-    private readonly Button hideToTray = new() { Text = "收起至托盘", AutoSize = true };
-    private readonly Button copyCuaToken = new() { Text = "Copy CUA Token", AutoSize = true, Enabled = false };
-    private readonly Button copyMcpConfig = new() { Text = "复制 MCP 配置", AutoSize = true };
+    private readonly MaterialButton hideToTray = new() { Text = "收起至托盘" };
+    private readonly MaterialButton copyCuaToken = new() { Text = "Copy CUA Token", Enabled = false };
+    private readonly MaterialButton copyMcpConfig = new() { Text = "复制 MCP 配置" };
     private NotifyIcon? trayIcon;
     private ContextMenuStrip? trayMenu;
     private Rectangle? consoleBounds;
