@@ -49,13 +49,17 @@ internal sealed partial class MainForm : Form
     private bool agentRunOnceRegistered;
     private CancellationTokenSource? connection;
 
-    public MainForm()
+    private Task? autoHandshake;
+    private readonly SemaphoreSlim handshakeGate = new(1, 1);
+
+    public MainForm(LaunchCliOptions options)
     {
         Text = "MiroWorld - M3 Unity";
+        ShowInTaskbar = !options.StartInTray;
         Size = new Size(1120, 780);
         MinimumSize = new Size(680, 480);
         var toolbar = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(4) };
-        toolbar.Controls.AddRange([childStatus, enable, connect, reconnect, resetChild, mode, handshake, heartbeat, notepad, shutdown, copyCommand, taskViewButton, hideToTray]);
+        toolbar.Controls.AddRange([childStatus, enable, connect, reconnect, resetChild, mode, handshake, heartbeat, notepad, shutdown, copyCommand, taskViewButton, hideToTray, contextMenuButton]);
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -76,6 +80,10 @@ internal sealed partial class MainForm : Form
             hotkey = new GlobalHotkeyManager(ToggleTaskView, Log);
             hotkey.Register(2, Keys.T, () => _ = ToggleActiveProjectionOwnerAsync());
             StartUnityServices();
+            if (options.StartInTray)
+                HideConsoleToTray();
+            if (options.OpenTargetPath is { } path)
+                BeginInvoke(() => _ = OpenTargetForAgentAsync(path));
         };
         taskViewButton.Click += (_, _) => ToggleTaskView();
         keepAlive.Tick += async (_, _) => await KeepAgentAliveAsync();
@@ -94,7 +102,7 @@ internal sealed partial class MainForm : Form
         };
         resetChild.Click += async (_, _) => await RunUiAsync(ResetChildSessionAsync);
         mode.Click += async (_, _) => await RunUiAsync(() => SetInteractiveModeAsync(workspace.State == WorkspaceState.ConnectedReadOnly));
-        handshake.Click += async (_, _) => await RunUiAsync(HandshakeAsync);
+        handshake.Click += async (_, _) => await RunUiAsync(() => HandshakeAsync());
         heartbeat.Click += async (_, _) => await RunUiAsync(() => CallAgentAsync(RpcAction.Heartbeat));
         notepad.Click += async (_, _) => await RunUiAsync(() => CallAgentAsync(RpcAction.LaunchApp, "notepad"));
         shutdown.Click += async (_, _) => await RunUiAsync(() => CallAgentAsync(RpcAction.Shutdown));
@@ -182,7 +190,7 @@ internal sealed partial class MainForm : Form
                         workspace.ConfirmConnected();
                         Log($"Reattached to existing child session {childSession} (read-only). Successful reconnects: {workspace.ReconnectCount}.");
                         UpdateUi();
-                        _ = RunUiAsync(AutoHandshakeAsync);
+                        autoHandshake = RunUiAsync(AutoHandshakeAsync);
                     }
                 };
                 candidate.LoginCompleted += () =>
@@ -195,7 +203,7 @@ internal sealed partial class MainForm : Form
                         workspace.ConfirmConnected();
                         RefreshWts();
                         Log($"Child login complete (read-only). Successful reconnects: {workspace.ReconnectCount}.");
-                        _ = RunUiAsync(AutoHandshakeAsync);
+                        autoHandshake = RunUiAsync(AutoHandshakeAsync);
                     }
                     else
                     {
@@ -289,6 +297,7 @@ internal sealed partial class MainForm : Form
         connection?.Cancel();
         connection?.Dispose();
         connection = null;
+        autoHandshake = null;
         ResetAgentConnection();
         disconnecting = false;
     }
@@ -342,14 +351,14 @@ internal sealed partial class MainForm : Form
             LogHandshakeFallback();
     }
 
-    private async Task HandshakeAsync()
+    private async Task HandshakeAsync(CancellationToken token = default)
     {
         if (connection is not { } active)
             return;
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(active.Token);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(active.Token, token);
         deadline.CancelAfter(RpcTimeout);
         try { await ProbeHandshakeAsync(deadline.Token); }
-        catch (OperationCanceledException) when (!active.IsCancellationRequested) { LogHandshakeFallback(); }
+        catch (OperationCanceledException) when (!active.IsCancellationRequested && !token.IsCancellationRequested) { LogHandshakeFallback(); }
     }
 
     private void LogHandshakeFallback()
@@ -363,6 +372,14 @@ internal sealed partial class MainForm : Form
 
     private async Task ProbeHandshakeAsync(CancellationToken token)
     {
+        await handshakeGate.WaitAsync(token);
+        try { await HandshakeCoreAsync(token); }
+        finally { handshakeGate.Release(); }
+    }
+
+    private async Task HandshakeCoreAsync(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
         if (agentConnection is not null)
         {
             Log("Agent connection is already verified.");

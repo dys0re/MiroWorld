@@ -4,7 +4,7 @@ using System.Text.Json.Serialization;
 
 namespace MiroWorld.Core;
 
-public enum RpcAction { Handshake, Heartbeat, LaunchApp, Shutdown, ListWindows, StartProjection, StopProjection, SetWindowOwner, SetInputOwner, SendWindowInput, ResizeWindow, CaptureWindowPng, GetWindowIcon }
+public enum RpcAction { Handshake, Heartbeat, LaunchApp, Shutdown, ListWindows, StartProjection, StopProjection, SetWindowOwner, SetInputOwner, SendWindowInput, ResizeWindow, CaptureWindowPng, GetWindowIcon, LaunchTarget }
 
 public enum InputEventKind { MouseMove, MouseDown, MouseUp, MouseWheel, KeyDown, KeyUp, TextInput, Click, DoubleClick }
 public enum MouseButtonKind { Left, Right, Middle }
@@ -33,10 +33,14 @@ public sealed record CaptureWindowPngResult(long Hwnd, int Width, int Height, st
     int AnchorOffsetX = 0, int AnchorOffsetY = 0, bool HasExpandedBounds = false);
 
 public sealed record RpcRequest([property: JsonRequired] Guid Id,
-    [property: JsonRequired] RpcAction Action, string? AppKey = null, long? Hwnd = null, OwnerRole? Owner = null, WindowInputEvent? Input = null, int? Width = null, int? Height = null, int? TargetPid = null)
+    [property: JsonRequired] RpcAction Action, string? AppKey = null, long? Hwnd = null, OwnerRole? Owner = null, WindowInputEvent? Input = null, int? Width = null, int? Height = null, int? TargetPid = null, string? TargetPath = null,
+    string? TargetArguments = null, string? WorkingDirectory = null)
 {
     public static RpcRequest Create(RpcAction action, string? appKey = null, long? hwnd = null, OwnerRole? owner = null, WindowInputEvent? input = null, int? width = null, int? height = null, int? targetPid = null) =>
         new(Guid.NewGuid(), action, appKey, hwnd, owner, input, width, height, targetPid);
+
+    public static RpcRequest CreateLaunchTarget(string targetPath, string? arguments = null, string? workingDirectory = null) =>
+        new(Guid.NewGuid(), RpcAction.LaunchTarget, TargetPath: targetPath, TargetArguments: arguments, WorkingDirectory: workingDirectory);
 }
 
 public sealed record RpcResponse([property: JsonRequired] Guid Id,
@@ -54,6 +58,7 @@ public sealed record HandshakeResult([property: JsonRequired] int Pid, [property
     [property: JsonRequired] string UserSid, [property: JsonRequired] string Version);
 public sealed record HeartbeatResult([property: JsonRequired] DateTimeOffset TimestampUtc, [property: JsonRequired] int SessionId);
 public sealed record LaunchAppResult([property: JsonRequired] int Pid);
+public sealed record LaunchTargetResult(int? Pid, string TargetPath);
 public sealed record ShutdownResult([property: JsonRequired] bool Accepted);
 
 public sealed record WindowInfo([property: JsonRequired] long Hwnd, [property: JsonRequired] string Title,

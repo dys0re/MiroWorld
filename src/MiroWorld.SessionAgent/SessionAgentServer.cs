@@ -38,6 +38,7 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         RpcAction.Handshake => RpcResponse.Ok(request.Id, identity),
         RpcAction.Heartbeat => RpcResponse.Ok(request.Id, new HeartbeatResult(DateTimeOffset.UtcNow, identity.SessionId)),
         RpcAction.LaunchApp => Launch(request),
+        RpcAction.LaunchTarget => LaunchTarget(request),
         RpcAction.ListWindows => RpcResponse.Ok(request.Id, new ListWindowsResult(EnumerateAndReconcile(), projections.Keys.ToArray())),
         RpcAction.StartProjection => StartProjection(request),
         RpcAction.StopProjection => request.Hwnd is > 0 and var hwnd
@@ -226,6 +227,53 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         foreach (var hwnd in projections.Keys)
             StopProjection(hwnd);
         ownership.ReleaseAllOnDisconnect();
+    }
+
+    internal static bool TryValidateLaunchTarget(string? path, out string normalizedPath, out string error)
+    {
+        normalizedPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(path) || path.Any(char.IsControl))
+        {
+            error = "A valid file path is required.";
+            return false;
+        }
+        // Require a Windows drive or UNC path, not a shell or URI scheme.
+        if (!Path.IsPathFullyQualified(path) || path.IndexOf("://", StringComparison.Ordinal) >= 0)
+        {
+            error = "A fully qualified Windows file path is required.";
+            return false;
+        }
+        if (!File.Exists(path))
+        {
+            error = "Target file does not exist or is inaccessible.";
+            return false;
+        }
+        normalizedPath = Path.GetFullPath(path);
+        error = string.Empty;
+        return true;
+    }
+
+    private static RpcResponse LaunchTarget(RpcRequest request)
+    {
+        if (!TryValidateLaunchTarget(request.TargetPath, out var path, out var error))
+            return RpcResponse.Reject(request.Id, error);
+        try
+        {
+            var start = new ProcessStartInfo(path)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = Directory.Exists(request.WorkingDirectory) ? request.WorkingDirectory :
+                    Path.GetDirectoryName(path) ?? Environment.SystemDirectory
+            };
+            if (!string.IsNullOrWhiteSpace(request.TargetArguments))
+                start.Arguments = request.TargetArguments;
+            using var process = Process.Start(start);
+            return RpcResponse.Ok(request.Id, new LaunchTargetResult(process?.Id, path));
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        {
+            return RpcResponse.Reject(request.Id, $"Target did not open: {ex.Message}");
+        }
     }
 
     private static RpcResponse Launch(RpcRequest request)

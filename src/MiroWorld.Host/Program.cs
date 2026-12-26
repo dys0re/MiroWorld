@@ -1,23 +1,59 @@
 using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Security;
 using MiroWorld.Windows;
 
 namespace MiroWorld.Host;
 
 internal static class Program
 {
+    internal static string HostExePath => Environment.ProcessPath is { } path &&
+        Path.GetFileName(path).Equals("MiroWorld.Host.exe", StringComparison.OrdinalIgnoreCase)
+        ? path : throw new InvalidOperationException("Run MiroWorld.Host.exe to register the Explorer menu.");
+
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args is ["--enable-child-sessions"])
+        LaunchCliOptions options;
+        try { options = SingleInstanceLauncher.ParseArgs(args); }
+        catch (ArgumentException) { return 2; }
+
+        if (options.EnableChildSessions)
         {
             try { WtsChildSessionService.EnableChildSessions(); return 0; }
             catch (Win32Exception ex) { return ex.NativeErrorCode == 0 ? 1 : ex.NativeErrorCode; }
         }
-        if (args.Length != 0)
-            return 2;
 
-        ApplicationConfiguration.Initialize();
-        Application.Run(new MainForm());
-        return 0;
+        try
+        {
+            if (options.RegisterContextMenu) { ExplorerContextMenu.Register(HostExePath); return 0; }
+            if (options.UnregisterContextMenu) { ExplorerContextMenu.Unregister(); return 0; }
+
+            using var launcher = new SingleInstanceLauncher();
+            if (!launcher.IsPrimary)
+            {
+                launcher.Forward(options.OpenTargetPath);
+                return 0;
+            }
+
+            ApplicationConfiguration.Initialize();
+            using var form = new MainForm(options);
+            form.Shown += (_, _) => launcher.StartListening(path => form.BeginInvoke(() =>
+            {
+                if (path is null)
+                    form.ShowConsole();
+                else
+                    _ = form.OpenTargetForAgentAsync(path);
+            }));
+            Application.Run(form);
+            return 0;
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException or ArgumentException or
+            InvalidOperationException or TimeoutException or OperationCanceledException or SecurityException)
+        {
+            Trace.TraceError("Host launcher: {0}", ex.Message);
+            return 1;
+        }
     }
 }

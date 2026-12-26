@@ -28,7 +28,11 @@ public sealed class NamedPipeRpcServer(string pipeName, int parentSessionId, ISe
                     if (request is null)
                         break;
                     var windowAction = request.Action is RpcAction.StartProjection or RpcAction.StopProjection or RpcAction.SetWindowOwner or RpcAction.SendWindowInput or RpcAction.ResizeWindow or RpcAction.CaptureWindowPng or RpcAction.GetWindowIcon;
-                    var response = request.Id == Guid.Empty || (request.Action != RpcAction.LaunchApp && request.AppKey is not null) ||
+                    var invalidLaunchTarget = request.Action == RpcAction.LaunchTarget
+                        ? string.IsNullOrWhiteSpace(request.TargetPath) || request.TargetPath.Length > 4096 ||
+                            request.TargetArguments is { Length: > 4096 } || request.WorkingDirectory is { Length: > 4096 }
+                        : request.TargetPath is not null || request.TargetArguments is not null || request.WorkingDirectory is not null;
+                    var response = invalidLaunchTarget || request.Id == Guid.Empty || (request.Action != RpcAction.LaunchApp && request.AppKey is not null) ||
                         (!windowAction && (request.Hwnd is not null || request.TargetPid is not null)) || request.TargetPid is <= 0 || (request.Action is not (RpcAction.SetWindowOwner or RpcAction.SetInputOwner) && request.Owner is not null) ||
                         (request.Action != RpcAction.SendWindowInput && request.Input is not null) ||
                         (request.Action != RpcAction.ResizeWindow && (request.Width is not null || request.Height is not null))
