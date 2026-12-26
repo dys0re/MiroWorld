@@ -145,9 +145,9 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         held.Point = (input.X, input.Y, input.NormX, input.NormY);
     }
 
-    private void ReleaseAgentHeldButtons(long? onlyHwnd = null)
+    private void ReleaseAgentHeldButtons()
     {
-        foreach (var key in agentHeldButtons.Keys.Where(key => onlyHwnd is null || key.Hwnd == onlyHwnd).ToArray())
+        foreach (var key in agentHeldButtons.Keys.ToArray())
         {
             if (!agentHeldButtons.Remove(key, out var held))
                 continue;
@@ -269,7 +269,7 @@ public sealed class SessionAgentServer(string pipeName, int parentSessionId, ISe
         var result = ownership.SetWindowOwner(window.Hwnd, window.Pid, owner);
         if (owner == OwnerRole.Human)
         {
-            ReleaseAgentHeldButtons(window.Hwnd);
+            ReleaseAgentHeldButtons();
             if (!injector.TryActivateWindow(window, out var error))
                 Trace.TraceWarning("Could not activate Human-owned window 0x{0:X}: {1}", window.Hwnd, error);
         }

@@ -108,16 +108,18 @@ public sealed class M82DragHWheelJpegTests
     }
 
     [Theory]
-    [InlineData(RpcAction.SetWindowOwner)]
-    [InlineData(RpcAction.SetInputOwner)]
-    public async Task SessionAgentReleasesHeldButtonOnHumanTakeoverAndStillRejectsAgentInput(RpcAction takeover)
+    [InlineData(RpcAction.SetWindowOwner, false)]
+    [InlineData(RpcAction.SetWindowOwner, true)] // Taking over a different window still preempts session-wide input.
+    [InlineData(RpcAction.SetInputOwner, false)]
+    public async Task SessionAgentReleasesHeldButtonOnHumanTakeoverAndStillRejectsAgentInput(RpcAction takeover, bool otherWindow)
     {
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var name = $"MiroWorld-test-{Guid.NewGuid():N}";
         var session = WtsChildSessionService.CurrentSessionId;
         var injector = new TestInputInjector();
-        var server = new SessionAgentServer(name, session, new NamedPipeSessionValidator(), () => [Agent],
-            inputInjector: injector).RunAsync(budget.Token);
+        var target = otherWindow ? Agent with { Hwnd = 43, Pid = 8 } : Agent;
+        var server = new SessionAgentServer(name, session, new NamedPipeSessionValidator(),
+            () => otherWindow ? [Agent, target] : [Agent], inputInjector: injector).RunAsync(budget.Token);
         try
         {
             var timeout = TimeSpan.FromSeconds(5);
@@ -135,7 +137,7 @@ public sealed class M82DragHWheelJpegTests
                 Assert.True((await SendInput(input)).Success);
 
             var request = takeover == RpcAction.SetWindowOwner
-                ? RpcRequest.Create(takeover, hwnd: Agent.Hwnd, targetPid: Agent.Pid, owner: OwnerRole.Human)
+                ? RpcRequest.Create(takeover, hwnd: target.Hwnd, targetPid: target.Pid, owner: OwnerRole.Human)
                 : RpcRequest.Create(takeover, owner: OwnerRole.Human);
             Assert.True((await Send(request)).Success);
             var cleanup = move with { Kind = InputEventKind.MouseUp, Actor = OwnerRole.Human, Button = down.Button };
