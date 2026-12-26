@@ -2,7 +2,7 @@ using System.Text.Json.Serialization;
 
 namespace MiroWorld.Core;
 
-public enum InputEventKind { MouseMove, MouseDown, MouseUp, MouseWheel, KeyDown, KeyUp, TextInput, Click, DoubleClick, KeyChord }
+public enum InputEventKind { MouseMove, MouseDown, MouseUp, MouseWheel, KeyDown, KeyUp, TextInput, Click, DoubleClick, KeyChord, MouseHWheel }
 [Flags]
 public enum KeyModifiers { None = 0, Ctrl = 1, Shift = 2, Alt = 4 }
 public enum MouseButtonKind { Left, Right, Middle }
@@ -20,7 +20,7 @@ public sealed record WindowInputEvent([property: JsonRequired] InputEventKind Ki
             InputEventKind.KeyDown or InputEventKind.KeyUp => VirtualKey is > 0 and < 255,
             InputEventKind.KeyChord => VirtualKey != 0 && (Modifiers & ~(KeyModifiers.Ctrl | KeyModifiers.Shift | KeyModifiers.Alt)) == 0,
             InputEventKind.TextInput => Text is { Length: > 0 and <= 4096 },
-            InputEventKind.MouseWheel => WheelDelta != 0,
+            InputEventKind.MouseWheel or InputEventKind.MouseHWheel => WheelDelta != 0,
             _ => true
         });
 }

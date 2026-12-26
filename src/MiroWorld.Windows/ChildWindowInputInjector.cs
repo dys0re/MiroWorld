@@ -223,6 +223,8 @@ public sealed class ChildWindowInputInjector(int parentSessionId) : IWindowInput
         }
         if (input.Kind == InputEventKind.MouseWheel)
             events.Add(Mouse(0x0800, absX, absY, unchecked((uint)input.WheelDelta)));
+        if (input.Kind == InputEventKind.MouseHWheel)
+            events.Add(Mouse(0x1000, absX, absY, unchecked((uint)input.WheelDelta)));
     }
 
     // RDP needs the absolute position on each action packet, not just on a preceding move.

@@ -11,14 +11,20 @@ public sealed class McpStdioServer(TextReader input, TextWriter output,
     private static readonly Tool[] Tools =
     [
         new("list_windows", "List Agent-owned windows and their opaque window IDs.", Schema([], [])),
-        new("screenshot", "Capture an Agent window as PNG. Pixel coordinates are relative to the returned image.",
+        new("screenshot", "Capture an Agent window as JPEG or PNG. Pixel coordinates are relative to the returned image.",
             Schema([WindowId(), ("max_width", Integer(320, 3840, 1280)), ("max_height", Integer(240, 2160, 800)),
-                ("native", new { type = "boolean", @default = false, description = "Do not combine with max_width or max_height." })], [])),
+                ("native", new { type = "boolean", @default = false, description = "Do not combine with max_width or max_height." }),
+                ("format", new { type = "string", @enum = new[] { "jpeg", "png" }, @default = "jpeg", description = "Image format (jpeg is much smaller and faster for vision models; png is lossless)." })], [])),
         new("click", "Left-click a pixel in a recent screenshot.", PointerSchema()),
         new("double_click", "Double-click a pixel in a recent screenshot.", PointerSchema()),
         new("right_click", "Right-click a pixel in a recent screenshot.", PointerSchema()),
         new("mouse_move", "Move the pointer to a pixel in a recent screenshot.", PointerSchema()),
-        new("scroll", "Scroll up or down at a pixel in a recent screenshot.", PointerSchema(scroll: true)),
+        new("scroll", "Scroll vertically or horizontally at a pixel in a recent screenshot.", PointerSchema(scroll: true)),
+        new("drag", "Press, smoothly drag, and release between two pixels in a recent screenshot.",
+            Schema([WindowId(), ("screenshot_id", String(64)), ("start_x", Integer(0)), ("start_y", Integer(0)),
+                ("end_x", Integer(0)), ("end_y", Integer(0)), ("duration_ms", Integer(50, 1500, 350)),
+                ("button", new { type = "string", @enum = new[] { "left", "right", "middle" }, @default = "left" })],
+                ["screenshot_id", "start_x", "start_y", "end_x", "end_y"])),
         new("type", "Type Unicode text into the foreground Agent window.",
             Schema([WindowId(), ("text", String(4096))], ["text"])),
         new("key", "Send one key chord (e.g. Ctrl+Shift+S or Enter) to the foreground Agent window.",
@@ -114,7 +120,7 @@ public sealed class McpStdioServer(TextReader input, TextWriter output,
         {
             if (string.IsNullOrEmpty(response.ImagePngBase64))
                 return ToolError("BRIDGE_ERROR", "The Host bridge returned no screenshot image.", false);
-            content.Add(new { type = "image", mimeType = "image/png", data = response.ImagePngBase64 });
+            content.Add(new { type = "image", mimeType = response.ImageMimeType ?? "image/png", data = response.ImagePngBase64 });
         }
         return new { content, isError = false };
     }
@@ -135,7 +141,7 @@ public sealed class McpStdioServer(TextReader input, TextWriter output,
         List<(string, object)> properties = [WindowId(), ("screenshot_id", String(64)), ("x", Integer(0)), ("y", Integer(0))];
         if (scroll)
         {
-            properties.Add(("direction", new { type = "string", @enum = new[] { "up", "down" } }));
+            properties.Add(("direction", new { type = "string", @enum = new[] { "up", "down", "left", "right" } }));
             properties.Add(("amount", Integer(1, 20, 3)));
         }
         return Schema(properties, scroll ? ["screenshot_id", "x", "y", "direction"] : ["screenshot_id", "x", "y"]);
