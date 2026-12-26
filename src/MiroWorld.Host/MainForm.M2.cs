@@ -35,6 +35,8 @@ internal sealed partial class MainForm
         contextMenuItem = new ToolStripMenuItem();
         contextMenuItem.Click += (_, _) => ToggleExplorerContextMenu();
         trayMenu.Items.Add(contextMenuItem);
+        checkUpdatesMenuItem.Click += async (_, _) => await CheckForUpdatesAsync(manual: true);
+        trayMenu.Items.Add(checkUpdatesMenuItem);
         trayMenu.Opening += (_, _) => UpdateExplorerContextMenuLabel();
         UpdateExplorerContextMenuLabel();
         contextMenuButton.Click += (_, _) => ToggleExplorerContextMenu();
@@ -48,18 +50,25 @@ internal sealed partial class MainForm
                 Clipboard.SetText(server.Token);
             return Task.CompletedTask;
         });
+        StartCua();
+        UpdateUi();
+    }
+
+    private void StartCua()
+    {
         try
         {
             cua = new CuaHttpServer((request, token) => InvokeAsync(async ct =>
             {
                 ct.ThrowIfCancellationRequested();
+                if (updating)
+                    throw new InvalidOperationException("MiroWorld is preparing an update.");
                 var rpc = agentConnection ?? throw new InvalidOperationException("Handshake first.");
                 return await SendAgentAsync(rpc, request);
             }, token));
             copyCuaToken.Enabled = true;
         }
         catch (Exception ex) when (IsOperational(ex)) { Log($"CUA listener could not start: {ex.Message}"); }
-        UpdateUi();
     }
 
     private void HideConsoleToTray()
@@ -103,6 +112,11 @@ internal sealed partial class MainForm
         agentConnection = null;
         agent = null;
         rpc?.Dispose();
+        CloseWorkspaceWindows();
+    }
+
+    private void CloseWorkspaceWindows()
+    {
         foreach (var form in projections.Values.ToArray())
             form.Close();
         projections.Clear();
@@ -111,7 +125,7 @@ internal sealed partial class MainForm
 
     private async Task<RpcResponse> SendAgentAsync(NamedPipeRpcConnection rpc, RpcRequest request, CancellationToken cancellationToken = default)
     {
-        if (agentConnection != rpc || connection is null)
+        if (updating || agentConnection != rpc || connection is null)
             throw new OperationCanceledException();
         var token = connection.Token;
         using var queued = CancellationTokenSource.CreateLinkedTokenSource(token, cancellationToken);
@@ -121,7 +135,7 @@ internal sealed partial class MainForm
                 throw new UnauthorizedAccessException("Child session changed; perform a new handshake.");
             var result = await rpc.SendAsync(request, RpcTimeout, queued.Token);
             token.ThrowIfCancellationRequested();
-            if (agentConnection != rpc)
+            if (updating || agentConnection != rpc)
                 throw new OperationCanceledException();
             return result;
         }
@@ -189,6 +203,8 @@ internal sealed partial class MainForm
 
     private void OpenTaskView()
     {
+        if (updating)
+            return;
         if (taskView is { } existing)
         {
             existing.Activate();
@@ -306,7 +322,7 @@ internal sealed partial class MainForm
 
     private async Task RunProjectionActionAsync(Func<Task> action)
     {
-        if (m2Busy)
+        if (updating || m2Busy)
             return;
         m2Busy = true;
         try { await action(); }
@@ -345,7 +361,7 @@ internal sealed partial class MainForm
             form = new ProjectedWindowForm(window, channel);
             channel = null;
             form.UpdateWindowMetadata(window.Title, await GetProjectionIconAsync(rpc, window.Hwnd));
-            if (agentConnection != rpc)
+            if (updating || agentConnection != rpc)
                 throw new OperationCanceledException();
             form.OpenTaskView += OpenTaskView;
             form.ReadOnlyClicked += () => Log("当前窗口由 Agent 托管（只读），按 Ctrl+Alt+T 或在任务栏缩略图点击“接管”即可操作");

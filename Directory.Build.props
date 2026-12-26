@@ -1,5 +1,8 @@
 <Project>
   <PropertyGroup>
+    <Version Condition="'$(Version)' == ''">0.7.0</Version>
+    <Product>MiroWorld</Product>
+    <Authors>MiroWorld</Authors>
     <TargetFramework>net10.0-windows</TargetFramework>
     <PlatformTarget>x64</PlatformTarget>
     <Nullable>enable</Nullable>

@@ -9,6 +9,7 @@ obj/
 *.nupkg
 *.snupkg
 TestResults/
+artifacts/
 *.log
 *.tmp
 
