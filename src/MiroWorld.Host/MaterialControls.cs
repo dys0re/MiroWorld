@@ -53,6 +53,9 @@ internal static class MaterialTheme
 
     internal static void PaintRoundedSurface(Graphics graphics, RectangleF bounds, float radius, Color fill, Color? border)
     {
+        if (bounds.Width <= 0 || bounds.Height <= 0)
+            return;
+
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
         using var path = CreateRoundedRectPath(bounds, radius);
         if (fill.A != 0)
@@ -137,8 +140,19 @@ internal sealed class MaterialButton : Button
 
     public override Size GetPreferredSize(Size proposedSize)
     {
-        var text = TextRenderer.MeasureText(Text, Font, Size.Empty, TextFlags);
-        return new Size(Math.Max(88, text.Width + 40), variant == MaterialButtonVariant.Filled ? 40 : 38);
+        var textSize = TextRenderer.MeasureText(Text, Font, Size.Empty, TextFlags);
+        var scale = DeviceDpi / 96f;
+        int padX = (int)Math.Round(20 * scale);
+        int padY = (int)Math.Round(10 * scale);
+        int minH = (int)Math.Round(38 * scale);
+        int minW = (int)Math.Round(88 * scale);
+        return new Size(Math.Max(minW, textSize.Width + padX * 2), Math.Max(minH, textSize.Height + padY * 2));
+    }
+
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        Parent?.PerformLayout(this, nameof(PreferredSize));
     }
 
     protected override void OnMouseEnter(EventArgs e) { hovered = true; Invalidate(); base.OnMouseEnter(e); }
@@ -289,7 +303,7 @@ internal sealed class MaterialCard : Panel
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        MaterialTheme.PaintRoundedSurface(e.Graphics, MaterialTheme.StrokeBounds(ClientSize), CornerRadius,
+        MaterialTheme.PaintRoundedSurface(e.Graphics, MaterialTheme.StrokeBounds(ClientSize), CornerRadius * (DeviceDpi / 96f),
             CardFillColor, ShowBorder ? CardBorderColor : null);
         base.OnPaint(e);
     }
@@ -321,8 +335,23 @@ internal sealed class MaterialStatusChip : Control
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     internal Color ChipTextColor { get => chipTextColor; set { chipTextColor = value; Invalidate(); } }
 
-    public override Size GetPreferredSize(Size proposedSize) =>
-        new(TextRenderer.MeasureText(Text, Font, Size.Empty, TextFlags).Width + 42, 30);
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        var textSize = TextRenderer.MeasureText(Text, Font, Size.Empty, TextFlags);
+        var scale = DeviceDpi / 96f;
+        int padX = (int)Math.Round(14 * scale);
+        int padY = (int)Math.Round(7 * scale);
+        int dotSize = (int)Math.Round(8 * scale);
+        int gap = (int)Math.Round(8 * scale);
+        int minH = (int)Math.Round(32 * scale);
+        return new Size(padX * 2 + dotSize + gap + textSize.Width, Math.Max(minH, textSize.Height + padY * 2));
+    }
+
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        Size = GetPreferredSize(Size.Empty);
+    }
 
     protected override void OnTextChanged(EventArgs e)
     {
@@ -346,10 +375,15 @@ internal sealed class MaterialStatusChip : Control
             ChipFillColor, MaterialTheme.OutlineVariant);
         using var halo = new SolidBrush(Color.FromArgb(48, DotColor));
         using var dot = new SolidBrush(DotColor);
+        var padX = LogicalToDeviceUnits(14);
+        var dotSize = LogicalToDeviceUnits(8);
+        var gap = LogicalToDeviceUnits(8);
+        var haloSize = LogicalToDeviceUnits(14);
         var y = Height / 2f;
-        e.Graphics.FillEllipse(halo, 10, y - 7, 14, 14);
-        e.Graphics.FillEllipse(dot, 13, y - 4, 8, 8);
-        TextRenderer.DrawText(e.Graphics, Text, Font, new Rectangle(29, 0, Math.Max(0, Width - 42), Height),
+        e.Graphics.FillEllipse(halo, padX + (dotSize - haloSize) / 2f, y - haloSize / 2f, haloSize, haloSize);
+        e.Graphics.FillEllipse(dot, padX, y - dotSize / 2f, dotSize, dotSize);
+        var textLeft = padX + dotSize + gap;
+        TextRenderer.DrawText(e.Graphics, Text, Font, new Rectangle(textLeft, 0, Math.Max(0, Width - textLeft - padX), Height),
             ChipTextColor, TextFlags | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
         base.OnPaint(e);
     }

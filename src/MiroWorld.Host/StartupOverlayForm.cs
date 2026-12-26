@@ -9,8 +9,9 @@ internal sealed class StartupOverlayForm : Form
     private const int WsExToolWindow = 0x00000080;
     private const int CornerRadius = 20;
     private readonly Image? brandImage = MaterialTheme.LoadBrandIcon();
-    private readonly Font titleFont = new("Segoe UI Semibold", 10.5f);
-    private readonly Font statusFont = new("Segoe UI", 9.5f);
+    private Font titleFont = new("Segoe UI Semibold", 14f, GraphicsUnit.Pixel);
+    private Font statusFont = new("Segoe UI", 9.5f * 96 / 72, GraphicsUnit.Pixel);
+    private int fontDpi = 96;
     private readonly System.Windows.Forms.Timer animation = new() { Interval = 30 };
     private readonly Stopwatch elapsed = new();
     private string status = "正在启动 Agent 工作区...";
@@ -23,11 +24,10 @@ internal sealed class StartupOverlayForm : Form
         ShowInTaskbar = false;
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
-        ClientSize = new Size(360, 92);
         BackColor = MaterialTheme.SurfaceContainerHigh;
         DoubleBuffered = true;
-        var area = Screen.PrimaryScreen?.WorkingArea ?? SystemInformation.WorkingArea;
-        Location = new Point(area.Right - Width - 24, area.Bottom - Height - 24);
+        ApplyDpiLayout();
+        PositionInWorkingArea(Screen.PrimaryScreen?.WorkingArea ?? SystemInformation.WorkingArea);
         animation.Tick += (_, _) => Invalidate(ProgressBounds);
     }
 
@@ -46,13 +46,54 @@ internal sealed class StartupOverlayForm : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
+        if (fontDpi != DeviceDpi)
+        {
+            ApplyDpiLayout();
+            PositionInWorkingArea(Screen.FromHandle(Handle).WorkingArea);
+        }
         MaterialTheme.SetWindowAttribute(Handle, 33, 2); // DWMWA_WINDOW_CORNER_PREFERENCE: DWMWCP_ROUND
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        if (!e.Cancel)
+            ApplyDpiLayout();
+    }
+
+    private float ScaledCornerRadius => CornerRadius * (DeviceDpi / 96f);
+
+    private void ApplyDpiLayout()
+    {
+        if (fontDpi != DeviceDpi)
+        {
+            // Use device pixels so font sizing follows this monitor, not the system DPI.
+            titleFont.Dispose();
+            statusFont.Dispose();
+            titleFont = new Font("Segoe UI Semibold", 10.5f * DeviceDpi / 72, GraphicsUnit.Pixel);
+            statusFont = new Font("Segoe UI", 9.5f * DeviceDpi / 72, GraphicsUnit.Pixel);
+            fontDpi = DeviceDpi;
+        }
+        ClientSize = LogicalToDeviceUnits(new Size(360, 92));
+        UpdateWindowRegion();
+        Invalidate();
+    }
+
+    private void PositionInWorkingArea(Rectangle area)
+    {
+        var inset = LogicalToDeviceUnits(24);
+        Location = new Point(area.Right - Width - inset, area.Bottom - Height - inset);
     }
 
     protected override void OnSizeChanged(EventArgs e)
     {
         base.OnSizeChanged(e);
-        using var outline = MaterialTheme.CreateRoundedRectPath(ClientRectangle, CornerRadius);
+        UpdateWindowRegion();
+    }
+
+    private void UpdateWindowRegion()
+    {
+        using var outline = MaterialTheme.CreateRoundedRectPath(ClientRectangle, ScaledCornerRadius);
         Region = new Region(outline);
     }
 
@@ -71,34 +112,55 @@ internal sealed class StartupOverlayForm : Form
         Invalidate();
     }
 
-    private Rectangle ProgressBounds => new(16, ClientSize.Height - 16, ClientSize.Width - 32, 4);
+    private Rectangle ProgressBounds
+    {
+        get
+        {
+            var inset = LogicalToDeviceUnits(16);
+            return new Rectangle(inset, ClientSize.Height - inset, ClientSize.Width - inset * 2, LogicalToDeviceUnits(4));
+        }
+    }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
         var graphics = e.Graphics;
-        MaterialTheme.PaintRoundedSurface(graphics, MaterialTheme.StrokeBounds(ClientSize), CornerRadius,
+        MaterialTheme.PaintRoundedSurface(graphics, MaterialTheme.StrokeBounds(ClientSize), ScaledCornerRadius,
             MaterialTheme.SurfaceContainerHigh, MaterialTheme.OutlineVariant);
 
-        if (brandImage is not null)
+        var track = ProgressBounds;
+        if (track.Width <= 0 || track.Height <= 0)
+            return;
+
+        var inset = track.Left;
+        var contentTop = LogicalToDeviceUnits(12);
+        var contentHeight = track.Top - LogicalToDeviceUnits(10) - contentTop;
+        var iconSize = LogicalToDeviceUnits(36);
+        if (brandImage is not null && contentHeight >= iconSize)
         {
             graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            graphics.DrawImage(brandImage, new Rectangle(16, 17, 36, 36));
+            graphics.DrawImage(brandImage, new Rectangle(inset, contentTop + (contentHeight - iconSize) / 2, iconSize, iconSize));
         }
-        var textLeft = brandImage is null ? 16 : 64;
-        var textWidth = Math.Max(0, ClientSize.Width - textLeft - 16);
-        const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
-            TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix |
-            TextFormatFlags.PreserveGraphicsClipping;
-        TextRenderer.DrawText(graphics, "MiroWorld", titleFont, new Rectangle(textLeft, 13, textWidth, 23),
-            MaterialTheme.OnSurface, flags);
-        TextRenderer.DrawText(graphics, status, statusFont, new Rectangle(textLeft, 36, textWidth, 21),
-            MaterialTheme.OnSurfaceVariant, flags);
 
-        var track = ProgressBounds;
-        MaterialTheme.PaintRoundedSurface(graphics, track, 2, MaterialTheme.SurfaceContainerHighest, null);
-        if (track.Width <= 0)
-            return;
+        var textLeft = brandImage is null ? inset : inset + iconSize + LogicalToDeviceUnits(12);
+        var textWidth = ClientSize.Width - textLeft - inset;
+        if (textWidth > 0 && contentHeight > 0)
+        {
+            const TextFormatFlags measureFlags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+            const TextFormatFlags drawFlags = measureFlags | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.PreserveGraphicsClipping;
+            var titleHeight = TextRenderer.MeasureText(graphics, Text, titleFont, Size.Empty, measureFlags).Height;
+            var statusHeight = TextRenderer.MeasureText(graphics, status, statusFont, Size.Empty, measureFlags).Height;
+            var gap = LogicalToDeviceUnits(4);
+            var textTop = contentTop + Math.Max(0, (contentHeight - titleHeight - gap - statusHeight) / 2);
+            TextRenderer.DrawText(graphics, Text, titleFont, new Rectangle(textLeft, textTop, textWidth, titleHeight),
+                MaterialTheme.OnSurface, drawFlags);
+            TextRenderer.DrawText(graphics, status, statusFont, new Rectangle(textLeft, textTop + titleHeight + gap, textWidth, statusHeight),
+                MaterialTheme.OnSurfaceVariant, drawFlags);
+        }
+
+        var trackRadius = track.Height / 2f;
+        MaterialTheme.PaintRoundedSurface(graphics, track, trackRadius, MaterialTheme.SurfaceContainerHighest, null);
 
         var segmentWidth = track.Width / 3f;
         var phase = (float)(elapsed.Elapsed.TotalMilliseconds % 1400 / 1400);
@@ -108,7 +170,7 @@ internal sealed class StartupOverlayForm : Form
         if (visibleSegment.Width <= 0)
             return;
 
-        using var indicator = MaterialTheme.CreateRoundedRectPath(visibleSegment, 2);
+        using var indicator = MaterialTheme.CreateRoundedRectPath(visibleSegment, trackRadius);
         using var gradient = new LinearGradientBrush(segment, MaterialTheme.Primary,
             MaterialTheme.StatusConnecting, LinearGradientMode.Horizontal);
         graphics.FillPath(gradient, indicator);
