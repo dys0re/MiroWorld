@@ -29,6 +29,7 @@ static async Task<McpBridgeResponse> DispatchAsync(McpBridgeRequest request, Can
     }
     catch (Exception ex) when (ex is IOException or TimeoutException || ex is OperationCanceledException && !ct.IsCancellationRequested)
     {
+        Console.Error.WriteLine($"MiroWorld MCP bridge error: {ex.GetType().Name}: {ex.Message}");
         return new(McpBridgeProtocol.Version, request.Id, false, "HOST_NOT_RUNNING",
             "The MiroWorld Host is unavailable or did not reply in time. Check the tray and window state before retrying.", true);
     }

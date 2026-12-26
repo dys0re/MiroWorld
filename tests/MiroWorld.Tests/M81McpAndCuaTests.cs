@@ -78,6 +78,31 @@ public sealed class M81McpAndCuaTests
         Assert.Equal((windowX, windowY), CuaCommandService.MapImagePointToWindow(x, y, imageW, imageH, nativeW, nativeH, offsetX, offsetY));
 
     [Fact]
+    public async Task McpPipeServerDeliversLargeResponseBeforeDisconnect()
+    {
+        var pipeName = $"MiroWorld-test-mcp-{Guid.NewGuid():N}";
+        var png = Convert.ToBase64String(new byte[256 * 1024]);
+        var service = FakeService([Agent], request => RpcResponse.Ok(request.Id,
+            new CaptureWindowPngResult(Agent.Hwnd, 1920, 1080, png, 12, 30, true)));
+        using var server = new McpPipeServer(WtsChildSessionService.CurrentSessionId, service, pipeName);
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        for (var i = 0; i < 3; i++)
+        {
+            using var pipe = ChildSessionPipeSecurity.CreateClient(pipeName);
+            await pipe.ConnectAsync(budget.Token);
+            var request = new McpBridgeRequest(McpBridgeProtocol.Version, $"capture-{i}", "screenshot",
+                JsonSerializer.SerializeToElement(new { native = true }));
+            await RpcMessages.WriteAsync(pipe, request, budget.Token);
+            var response = await RpcMessages.ReadAsync<McpBridgeResponse>(pipe, budget.Token);
+            Assert.NotNull(response);
+            Assert.True(response.Ok, response.ErrorMessage);
+            Assert.Equal(request.Id, response.Id);
+            Assert.Equal(png, response.ImagePngBase64);
+            Assert.Equal(1920, response.Data!.Value.GetProperty("image_width").GetInt32());
+        }
+    }
+
+    [Fact]
     public async Task ListsOnlyAgentWindowsAndKeepsIdsStableUntilReset()
     {
         var service = FakeService([Human, Agent], _ => throw new InvalidOperationException());
