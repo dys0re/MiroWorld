@@ -51,6 +51,7 @@ internal sealed class ProjectedWindowForm : Form
     internal int TargetPid { get; }
     public ProjectedWindowForm(WindowInfo window, IFrameTransport channel)
     {
+        targetHwnd = window.Hwnd;
         TargetPid = window.Pid;
         this.channel = channel;
         appId = $"MiroWorld.Projection.P{Environment.ProcessId}.W{window.Hwnd:X}";
@@ -88,7 +89,20 @@ internal sealed class ProjectedWindowForm : Form
         };
         MouseCaptureChanged += (_, _) => ReleaseLostButtons();
         MouseUp += (_, e) => ForwardMouse(InputEventKind.MouseUp, e);
-        MouseWheel += (_, e) => ForwardMouse(InputEventKind.MouseWheel, e);
+        MouseWheel += (_, e) =>
+        {
+            // Windows can deliver wheel messages to the focused root instead of the hovered satellite.
+            var screen = PointToScreen(e.Location);
+            foreach (var hwnd in satelliteOrder.Reverse())
+            {
+                var satellite = satellites[hwnd];
+                if (!satellite.Visible || !satellite.Bounds.Contains(screen)) continue;
+                var local = satellite.PointToClient(screen);
+                satellite.Forward(InputEventKind.MouseWheel, new MouseEventArgs(e.Button, e.Clicks, local.X, local.Y, e.Delta));
+                return;
+            }
+            ForwardMouse(InputEventKind.MouseWheel, e);
+        };
         KeyDown += (_, e) => ForwardKeyDown(e);
         KeyUp += (_, e) => ForwardKeyUp(e);
         KeyPress += (_, e) => ForwardText(e);
@@ -100,7 +114,8 @@ internal sealed class ProjectedWindowForm : Form
         ResizeEnd += (_, _) =>
         {
             inSizeMove = false;
-            ApplyFrameRegion();
+            if (channel is IProjectionFrameTransport) SyncSatellites();
+            else ApplyFrameRegion();
             if (OwnerRole == OwnerRole.Human && WindowState == FormWindowState.Normal && ClientSize != resizeStart)
             {
                 frameBeforeResize = bitmap?.Size ?? Size.Empty;
@@ -129,7 +144,8 @@ internal sealed class ProjectedWindowForm : Form
         appliedRegions = null;
         customRegion = false;
         base.OnHandleCreated(e);
-        ApplyFrameRegion();
+        if (channel is IProjectionFrameTransport) SyncSatellites();
+        else ApplyFrameRegion();
         TaskbarUnityBridge.SetAppUserModelId(Handle, appId);
         // Windows 11 shell decorations; unsupported attributes safely return a failing HRESULT.
         DwmSetWindowAttribute(Handle, 34, 0xFFFFFFFEu, sizeof(uint)); // DWMWA_BORDER_COLOR / DWMWA_COLOR_NONE
@@ -351,6 +367,7 @@ internal sealed class ProjectedWindowForm : Form
             heldButtons.Clear();
             ResetHumanInput(emitKeyUp: false);
             Capture = false;
+            foreach (var satellite in satellites.Values) satellite.Capture = false;
         }
         else
             ApplyImeState();
@@ -358,9 +375,9 @@ internal sealed class ProjectedWindowForm : Form
         Invalidate();
     }
 
-    private void ReleaseLostButtons()
+    internal void ReleaseLostButtons()
     {
-        if (disposed || Disposing || inSizeMove || heldButtons.Count == 0 || Capture)
+        if (disposed || Disposing || inSizeMove || heldButtons.Count == 0 || Capture || satellites.Values.Any(s => s.Capture))
             return;
         var point = PointToClient(MousePosition);
         foreach (var button in heldButtons.Order().ToArray())
@@ -368,12 +385,15 @@ internal sealed class ProjectedWindowForm : Form
         heldButtons.Clear();
     }
 
-    private void ForwardMouse(InputEventKind kind, MouseEventArgs e)
+    internal static bool AllowMouse(InputEventKind kind, bool held, bool focused) =>
+        kind != InputEventKind.MouseMove || held || focused;
+
+    internal void ForwardMouse(InputEventKind kind, MouseEventArgs e, SatelliteWindowForm? satellite = null, Point? guest = null)
     {
-        if (OwnerRole != OwnerRole.Human)
+        if (OwnerRole != OwnerRole.Human || !AllowMouse(kind, heldButtons.Count != 0, CanForwardHumanInput))
             return;
         var rect = ClientRectangle;
-        if (bitmap is null || rect.Width <= 0 || rect.Height <= 0 || (!rect.Contains(e.Location) && (heldButtons.Count == 0 ||
+        if (bitmap is null || rect.Width <= 0 || rect.Height <= 0 || (satellite == null && !rect.Contains(e.Location) && (heldButtons.Count == 0 ||
             kind is InputEventKind.MouseDown or InputEventKind.MouseWheel)))
             return;
         var button = e.Button switch
@@ -383,6 +403,8 @@ internal sealed class ProjectedWindowForm : Form
             MouseButtons.Middle => MouseButtonKind.Middle,
             _ => (MouseButtonKind?)null
         };
+        Control source = satellite ?? (Control)this;
+        var rootPoint = satellite == null ? e.Location : PointToClient(satellite.PointToScreen(e.Location));
         switch (kind)
         {
             case InputEventKind.MouseMove:
@@ -394,26 +416,26 @@ internal sealed class ProjectedWindowForm : Form
             case InputEventKind.MouseDown:
                 if (button is null || !heldButtons.Add(e.Button))
                     return;
-                if (!Capture)
-                    Capture = true;
+                if (!source.Capture)
+                    source.Capture = true;
                 keyboard.FlushPendingModifiers(EmitInput);
                 if (e.Button == MouseButtons.Left)
                 {
-                    lastHumanClick = e.Location;
+                    lastHumanClick = rootPoint;
                     UpdateImePosition();
                 }
                 break;
             case InputEventKind.MouseUp:
                 if (button is null || !heldButtons.Remove(e.Button))
                     return;
-                if (heldButtons.Count == 0 && Capture)
-                    Capture = false;
+                if (heldButtons.Count == 0 && source.Capture)
+                    source.Capture = false;
                 break;
         }
-        var (nx, ny) = NormalizePoint(e.Location, ClientSize);
+        var (nx, ny) = NormalizePoint(rootPoint, ClientSize);
         // Also send exact pixels because the existing M3 normalized-only input uses length - 1.
         var dragging = kind == InputEventKind.MouseUp || (kind == InputEventKind.MouseMove && heldButtons.Count > 0);
-        var point = ToMainWindowPoint(e.Location, rect.Size, bitmap.Size, frameAnchor, clamp: !dragging);
+        var point = guest ?? ToMainWindowPoint(e.Location, rect.Size, bitmap.Size, frameAnchor, clamp: !dragging);
         InputEvent?.Invoke(new(kind, OwnerRole.Human, nx, ny, point.X, point.Y, button, WheelDelta: e.Delta));
     }
 
@@ -468,8 +490,106 @@ internal sealed class ProjectedWindowForm : Form
 
     private void EmitInput(WindowInputEvent input) => InputEvent?.Invoke(input);
 
+    private readonly long targetHwnd;
+    private readonly Dictionary<long, SatelliteWindowForm> satellites = [];
+    private readonly Dictionary<long, ulong> appliedVersions = [];
+    private long[] satelliteOrder = [];
+
+    private void ApplyProjection(ProjectionFrameInfo frame)
+    {
+        var root = frame.Root;
+        if (root.Hwnd != targetHwnd) return;
+        caption = frame.Caption;
+        var size = new Size(root.Width, root.Height);
+        var resized = bitmap?.Size != size;
+        if (resized || appliedVersions.GetValueOrDefault(root.Hwnd) != root.ContentVersion)
+        {
+            Upload(ref bitmap, scratch.AsSpan(0, (int)root.ByteCount), root.Width, root.Height, root.Stride);
+            appliedVersions[root.Hwnd] = root.ContentVersion;
+            if (resized && !inSizeMove && WindowState == FormWindowState.Normal && ClientSize != size)
+                SetWindowPos(Handle, 0, Location.X, Location.Y, size.Width, size.Height,
+                    SwpNoZOrder | SwpNoActivate | SwpNoOwnerZOrder | SwpNoCopyBits | 2);
+            Invalidate();
+        }
+
+        var order = frame.Surfaces.Skip(1).Select(s => s.Hwnd).ToArray();
+        var reorder = !order.AsSpan().SequenceEqual(satelliteOrder);
+        if (reorder)
+        {
+            foreach (var hwnd in satelliteOrder)
+                if (!order.Contains(hwnd))
+                {
+                    satellites.Remove(hwnd, out var removed);
+                    appliedVersions.Remove(hwnd);
+                    removed?.Dispose();
+                }
+            satelliteOrder = order;
+        }
+        foreach (var s in frame.Surfaces.AsSpan(1))
+        {
+            if (!satellites.TryGetValue(s.Hwnd, out var satellite))
+                satellites.Add(s.Hwnd, satellite = new SatelliteWindowForm(this, s.Hwnd));
+            var moved = resized || s.OffsetX != satellite.OffsetX || s.OffsetY != satellite.OffsetY ||
+                satellite.AppliedContentVersion == 0;
+            satellite.OffsetX = s.OffsetX;
+            satellite.OffsetY = s.OffsetY;
+            if (satellite.AppliedContentVersion != s.ContentVersion)
+            {
+                moved |= satellite.FrameSize != new Size(s.Width, s.Height);
+                satellite.UpdateBitmap(scratch.AsSpan(s.PixelOffset, (int)s.ByteCount), s.Width, s.Height, s.Stride, s.ContentVersion);
+                appliedVersions[s.Hwnd] = s.ContentVersion;
+            }
+            if (moved) SyncSatellite(satellite);
+        }
+        if (reorder) OrderSatellites();
+    }
+
+    private void SyncSatellite(SatelliteWindowForm satellite)
+    {
+        if (WindowState == FormWindowState.Minimized || !Visible)
+        {
+            satellite.Hide();
+            return;
+        }
+        satellite.SyncPosition(Location, ClientSize, bitmap!.Size);
+        if (!satellite.Visible) satellite.Show(this);
+    }
+
+    private void OrderSatellites()
+    {
+        foreach (var hwnd in satelliteOrder)
+            if (satellites[hwnd].Visible)
+                SetWindowPos(satellites[hwnd].Handle, 0, 0, 0, 0, 0, SwpNoActivate | SwpNoOwnerZOrder | 3);
+    }
+
+    private void SyncSatellites()
+    {
+        if (disposed || satellites == null || bitmap == null) return;
+        var restoring = Visible && WindowState != FormWindowState.Minimized && satellites.Values.Any(s => !s.Visible);
+        foreach (var satellite in satellites.Values) SyncSatellite(satellite);
+        if (restoring) OrderSatellites();
+    }
+
+    protected override void OnMove(EventArgs e)
+    {
+        base.OnMove(e);
+        SyncSatellites();
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        SyncSatellites();
+    }
+
     internal void ReadFrame()
     {
+        if (channel is IProjectionFrameTransport projection)
+        {
+            if (projection.TryReadProjectionFrame(ref scratch, out var snapshot, ref sequence, appliedVersions))
+                ApplyProjection(snapshot);
+            return;
+        }
         var updated = channel.TryReadFrame(ref scratch, out var frame, ref sequence);
         if (updated)
             UpdateFrame(frame);
@@ -511,24 +631,29 @@ internal sealed class ProjectedWindowForm : Form
     internal static Point Reanchor(Point origin, Point oldAnchor, Point newAnchor) =>
         new(origin.X + oldAnchor.X - newAnchor.X, origin.Y + oldAnchor.Y - newAnchor.Y);
 
-    private void UpdateFrame(FrameInfo frame)
+    internal static unsafe void Upload(ref Bitmap? bitmap, ReadOnlySpan<byte> pixels, int width, int height, int stride)
     {
-        if (bitmap is null || bitmap.Width != frame.Width || bitmap.Height != frame.Height)
+        if (bitmap?.Size != new Size(width, height))
         {
-            var replacement = new Bitmap(frame.Width, frame.Height, PixelFormat.Format32bppRgb);
+            var replacement = new Bitmap(width, height, PixelFormat.Format32bppRgb);
             bitmap?.Dispose();
             bitmap = replacement;
         }
-        var bits = bitmap.LockBits(new Rectangle(0, 0, frame.Width, frame.Height), ImageLockMode.WriteOnly, bitmap.PixelFormat);
+        var bits = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, bitmap.PixelFormat);
         try
         {
-            if (bits.Stride == frame.Stride && bits.Stride == frame.Width * 4)
-                Marshal.Copy(scratch, 0, bits.Scan0, frame.Stride * frame.Height);
+            if (bits.Stride == stride && stride == width * 4)
+                pixels.CopyTo(new Span<byte>((void*)bits.Scan0, stride * height));
             else
-                for (var row = 0; row < frame.Height; row++)
-                    Marshal.Copy(scratch, row * frame.Stride, bits.Scan0 + row * bits.Stride, frame.Width * 4);
+                for (var row = 0; row < height; row++)
+                    pixels.Slice(row * stride, width * 4).CopyTo(new Span<byte>((void*)(bits.Scan0 + row * bits.Stride), width * 4));
         }
         finally { bitmap.UnlockBits(bits); }
+    }
+
+    private void UpdateFrame(FrameInfo frame)
+    {
+        Upload(ref bitmap, scratch.AsSpan(0, frame.Stride * frame.Height), frame.Width, frame.Height, frame.Stride);
         frameRegions = frame.Regions;
         caption = frame.Caption;
         frameAnchor = new Point(frame.AnchorOffsetX, frame.AnchorOffsetY);
@@ -561,7 +686,8 @@ internal sealed class ProjectedWindowForm : Form
     protected override void OnSizeChanged(EventArgs e)
     {
         base.OnSizeChanged(e);
-        ApplyFrameRegion();
+        if (channel is IProjectionFrameTransport) SyncSatellites();
+        else ApplyFrameRegion();
     }
 
     private void ApplyFrameRegion(bool redraw = true)
@@ -661,6 +787,8 @@ internal sealed class ProjectedWindowForm : Form
         if (disposing && !disposed)
         {
             disposed = true;
+            foreach (var satellite in satellites.Values) satellite.Dispose();
+            satellites.Clear();
             refresh.Dispose();
             readOnlyTip.Dispose();
             taskbar.Dispose();
@@ -677,7 +805,7 @@ internal sealed class ProjectedWindowForm : Form
     }
 
     [DllImport("user32.dll")]
-    private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int width, int height, uint flags);
+    internal static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
     [DllImport("user32.dll")] private static extern short GetKeyState(int virtualKey);
     [DllImport("user32.dll", EntryPoint = "SendMessageW")]

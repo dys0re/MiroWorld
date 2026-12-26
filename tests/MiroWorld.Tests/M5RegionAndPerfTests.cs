@@ -11,7 +11,7 @@ public sealed class M5RegionAndPerfTests
     private static readonly FrameInfo Frame = new(4, 4, 16, 1, Regions: Cutout);
 
     [Fact]
-    public void V3RoundTripsRegionsAndRejectsInvalidGeometry()
+    public void V4RoundTripsRegionsAndRejectsInvalidGeometry()
     {
         using var writer = SharedMemoryFrameChannel.CreateWriter(64);
         using var reader = SharedMemoryFrameChannel.OpenReader(writer.ChannelPath, 64);
@@ -29,15 +29,15 @@ public sealed class M5RegionAndPerfTests
     }
 
     [Fact]
-    public void V3RejectsPreviousVersionAtCorrectLength()
+    public void V4RejectsPreviousVersionAtCorrectLength()
     {
         using var writer = SharedMemoryFrameChannel.CreateWriter(64);
         var path = Path.Combine(Path.GetDirectoryName(writer.ChannelPath)!, $"{Guid.NewGuid():N}.shm");
         using var file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite,
             FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.DeleteOnClose);
-        file.SetLength(8 + 2 * (304 + 64));
+        file.SetLength(8 + 2 * (672 + 64));
         file.Position = 4;
-        file.Write(BitConverter.GetBytes(2));
+        file.Write(BitConverter.GetBytes(3));
         file.Flush();
         Assert.Throws<InvalidDataException>(() => SharedMemoryFrameChannel.OpenReader(path, 64));
     }
