@@ -125,25 +125,41 @@ internal sealed partial class MainForm
         if (workspace.State != WorkspaceState.Disconnected)
             workspace.Disconnect();
 
-        // A successful lookup with no child is safe; a timeout or failed logoff is not.
-        var loggedOff = await Task.Run(() =>
-        {
-            var noChild = false;
-            return TryLogoffChildSessionOnExit(parentSession, () =>
-            {
-                var id = wts.GetChildSessionId();
-                Volatile.Write(ref noChild, id is null);
-                return id;
-            }, wts.LogoffChildSession, TimeSpan.FromSeconds(5)) || Volatile.Read(ref noChild);
-        });
+        var loggedOff = await Task.Run(() => CanProceedWithUpdateLogoff(parentSession, wts.GetChildSessionId,
+            wts.GetChildLogonState, wts.LogoffChildSession, TimeSpan.FromSeconds(5)));
 
         if (IsDisposed || Disposing)
             return;
-        if (loggedOff)
-            childSession = null;
         if (!loggedOff || !clearedRunOnce)
+        {
+            Log($"Update pre-check failed: loggedOff={loggedOff}, clearedRunOnce={clearedRunOnce}, childSession={childSession?.ToString() ?? "none"}.");
+            if (loggedOff)
+                childSession = null;
             throw new InvalidOperationException("无法确认子会话已注销或启动项已清理。请稍后重试。");
+        }
+        childSession = null;
         updater.ApplyAndRestart(update);
+    }
+
+    internal static bool CanProceedWithUpdateLogoff(int parentSessionId, Func<int?> getChildSessionId,
+        Func<int, ChildLogonState> getChildLogonState, Func<int, bool> logoffSession, TimeSpan timeout)
+    {
+        try
+        {
+            var id = getChildSessionId();
+            if (id is null || id <= 0 || id == parentSessionId)
+                return true;
+
+            if (TryLogoffChildSessionOnExit(parentSessionId, () => id, logoffSession, timeout))
+                return true;
+
+            // An unlogged Winlogon session has no user agent to hold update files open.
+            return getChildLogonState(id.Value) == ChildLogonState.NotLoggedOn;
+        }
+        catch (Exception ex) when (IsOperational(ex) || ex is OverflowException)
+        {
+            return false;
+        }
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
