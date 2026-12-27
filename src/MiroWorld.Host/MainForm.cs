@@ -50,7 +50,10 @@ internal sealed partial class MainForm : Form
     private readonly WtsChildSessionService wts = new();
     private readonly WorkspaceStateMachine workspace = new($"MiroWorld-Agent-S{WtsChildSessionService.CurrentSessionId}");
     private readonly CancellationTokenSource lifetime = new();
-    private readonly System.Windows.Forms.Timer connectionTimeout = new() { Interval = 45000 };
+    private const int ChildLogonTimeout = 45000;
+    private const int ManualLogonTimeout = 180_000;
+    private readonly System.Windows.Forms.Timer connectionTimeout = new() { Interval = ChildLogonTimeout };
+    private readonly System.Windows.Forms.Timer logonStallTimer = new() { Interval = 9000 };
     private readonly int parentSession = WtsChildSessionService.CurrentSessionId;
     private readonly string userSid = WtsChildSessionService.CurrentUser.Value;
     private readonly string agentPath = Path.Combine(AppContext.BaseDirectory, "MiroWorld.SessionAgent.exe");
@@ -67,6 +70,7 @@ internal sealed partial class MainForm : Form
         ScrollBars = ScrollBars.Vertical, WordWrap = false, TabStop = false };
     private readonly MaterialButton enable = new() { Variant = MaterialButtonVariant.FilledTonal, Text = "启用工作区 (UAC)" };
     private readonly MaterialButton connect = new() { Variant = MaterialButtonVariant.Filled, Text = "连接工作区" };
+    private readonly MaterialButton credentialConnect = new() { Variant = MaterialButtonVariant.Outlined, Text = "凭据登录" };
     private readonly MaterialButton reconnect = new() { Text = "Disconnect / Reconnect" };
     private readonly MaterialButton resetChild = new() { Text = "重置工作区" };
     private readonly MaterialButton mode = new();
@@ -81,6 +85,8 @@ internal sealed partial class MainForm : Form
     private bool? enabled;
     private bool busy;
     private bool disconnecting;
+    private bool credentialFallbackAttempted;
+    private bool interactiveLogonPending;
     private bool agentRunOnceRegistered;
     private CancellationTokenSource? connection;
 
@@ -128,6 +134,7 @@ internal sealed partial class MainForm : Form
             finally { if (!IsDisposed) RefreshWts(); }
         });
         connect.Click += (_, _) => ConnectSession(reconnecting: false);
+        credentialConnect.Click += (_, _) => ConnectSession(reconnecting: false, promptForCredentials: true);
         reconnect.Click += (_, _) =>
         {
             if (workspace.IsConnected || workspace.State == WorkspaceState.Connecting)
@@ -147,6 +154,7 @@ internal sealed partial class MainForm : Form
             Log("Copied the command for manual startup. Child clipboard redirection stays disabled.");
             return Task.CompletedTask;
         });
+        logonStallTimer.Tick += (_, _) => HandleChildLogonFallback();
         connectionTimeout.Tick += (_, _) => Fault(disconnecting ? "RDP disconnect timed out." : "Child logon timed out.");
         UpdateUi();
     }
@@ -175,7 +183,7 @@ internal sealed partial class MainForm : Form
             AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Top,
             BackColor = MaterialTheme.SurfaceContainer
         };
-        toolbar.Controls.AddRange([connect, taskViewButton, resetChild, copyMcpConfig, contextMenuButton,
+        toolbar.Controls.AddRange([connect, credentialConnect, taskViewButton, resetChild, copyMcpConfig, contextMenuButton,
             hideToTray, checkUpdatesButton, enable, reconnect, mode, handshake, heartbeat, notepad, shutdown, copyCommand]);
         var actionCard = new MaterialCard
         {
@@ -378,14 +386,23 @@ internal sealed partial class MainForm : Form
                         return;
                     RefreshWts();
                     // Reconnecting to an already-logged-on (Disc) child session fires OnConnected without OnLoginComplete.
-                    if (childSession is > 0 && childSession != parentSession)
+                    if (childSession is > 0 && childSession != parentSession && wts.IsChildSessionLoggedOn(childSession.Value))
                     {
-                        connectionTimeout.Stop();
-                        workspace.ConfirmConnected();
+                        CompleteChildLogon(candidate);
                         Log($"Reattached to existing child session {childSession} (read-only). Successful reconnects: {workspace.ReconnectCount}.");
                         UpdateUi();
                         autoHandshake = RunUiAsync(AutoHandshakeAsync);
                     }
+                    else if (!credentialFallbackAttempted && !interactiveLogonPending)
+                    {
+                        logonStallTimer.Start();
+                    }
+                };
+                candidate.LogonError += code =>
+                {
+                    if (view == candidate && workspace.State == WorkspaceState.Connecting &&
+                        RdpChildSessionHost.IsLogonFailureCode(code) && !credentialFallbackAttempted && !interactiveLogonPending)
+                        HandleChildLogonFallback();
                 };
                 candidate.LoginCompleted += () =>
                 {
@@ -393,8 +410,7 @@ internal sealed partial class MainForm : Form
                         return;
                     if (workspace.State == WorkspaceState.Connecting)
                     {
-                        connectionTimeout.Stop();
-                        workspace.ConfirmConnected();
+                        CompleteChildLogon(candidate);
                         RefreshWts();
                         Log($"Child login complete (read-only). Successful reconnects: {workspace.ReconnectCount}.");
                         autoHandshake = RunUiAsync(AutoHandshakeAsync);
@@ -417,6 +433,13 @@ internal sealed partial class MainForm : Form
                         else
                             workspace.Disconnect();
                     }
+                    if (credentialFallbackAttempted)
+                    {
+                        // Do not reuse an ActiveX instance that may have held explicit credentials.
+                        view = null;
+                        try { candidate.Dispose(); }
+                        catch (Exception ex) when (IsOperational(ex)) { Log("Could not release the previous RDP view cleanly."); }
+                    }
                     Log($"RDP disconnected (reason {reason}).");
                     RefreshWts();
                 };
@@ -433,42 +456,129 @@ internal sealed partial class MainForm : Form
         throw new InvalidOperationException("No supported x64 RDP ActiveX control could be activated.");
     }
 
-    private void ConnectSession(bool reconnecting)
+    private void ConnectSession(bool reconnecting, bool promptForCredentials = false)
     {
         if (updating)
             return;
         RefreshWts();
         if (enabled != true)
             return;
+        logonStallTimer.Stop();
+        connectionTimeout.Interval = ChildLogonTimeout;
+        interactiveLogonPending = credentialFallbackAttempted = false;
         workspace.BeginConnect();
         connection = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         UpdateUi();
+        if (promptForCredentials)
+        {
+            HandleChildLogonFallback(startWithPrompt: true);
+            return;
+        }
+        try { ConnectView(reconnecting); }
+        catch (Exception ex) when (IsOperational(ex)) { Fault($"RDP connection failed: {ex.Message}"); }
+        UpdateUi();
+    }
+
+    private void ConnectView(bool reconnecting, EphemeralRdpCredential? credential = null)
+    {
+        view ??= CreateView();
+        if (File.Exists(agentPath))
+        {
+            view.SetInitialProgram(AgentCommand, AppContext.BaseDirectory);
+            if (!agentRunOnceRegistered)
+                RegisterAgentRunOnce();
+        }
+        else
+        {
+            view.SetInitialProgram(null, null);
+            Log($"Missing agent executable: {agentPath}");
+        }
+        if (credential is not null)
+            view.SetEphemeralCredentials(credential.Domain, credential.UserName, credential.Password);
+        if (reconnecting)
+            view.Reconnect();
+        else
+            view.Connect();
+        if (workspace.State == WorkspaceState.Connecting)
+            connectionTimeout.Start();
+        Log($"Frame-buffer redirection: {FrameBufferStatus}.");
+    }
+
+    private void CompleteChildLogon(RdpChildSessionHost candidate)
+    {
+        connectionTimeout.Stop();
+        connectionTimeout.Interval = ChildLogonTimeout;
+        logonStallTimer.Stop();
+        interactiveLogonPending = false;
+        candidate.ClearEphemeralCredentials();
+        candidate.SetInteractive(false);
+        workspace.ConfirmConnected();
+    }
+
+    private void HandleChildLogonFallback(bool startWithPrompt = false)
+    {
+        logonStallTimer.Stop();
+        if (workspace.State != WorkspaceState.Connecting || disconnecting || updating ||
+            credentialFallbackAttempted || interactiveLogonPending || connection is not { } attempt)
+            return;
+        connectionTimeout.Stop();
+        credentialFallbackAttempted = interactiveLogonPending = true;
+        if (!Visible)
+            ShowConsole();
+        view?.SetInteractive(true);
+        if (!startWithPrompt)
+            Log("检测到子会话停留在 Windows 登录界面（常见于 Win11 指纹/PIN 登录），正在请求系统凭据验证...");
+        UpdateUi();
+
         try
         {
-            view ??= CreateView();
-            if (File.Exists(agentPath))
+            using var cred = WindowsCredentialPrompt.Prompt(Handle, "MiroWorld — 验证当前用户凭据",
+                "当前会话使用指纹/PIN 登录，需要验证一次 Windows 账户密码以启动镜像工作区（密码仅用于本次连接，不会被保存）。",
+                $"{Environment.UserDomainName}\\{Environment.UserName}");
+            // CredUI pumps messages; a disconnect, shutdown or late logon may have finished this attempt.
+            if (connection != attempt || disconnecting || updating || workspace.State != WorkspaceState.Connecting)
+                return;
+
+            if (cred is not null)
             {
-                view.SetInitialProgram(AgentCommand, AppContext.BaseDirectory);
-                RegisterAgentRunOnce();
+                Log("已获取临时凭据，正在重新连接子会话...");
+                RefreshWts();
+                var stalled = view;
+                view = null; // Ignore disconnect callbacks from the discarded ActiveX control.
+                if (stalled is not null)
+                {
+                    try { stalled.Disconnect(); }
+                    catch (Exception ex) when (IsOperational(ex)) { Log("Could not disconnect the previous RDP view cleanly."); }
+                    finally { stalled.Dispose(); }
+                }
+                if (childSession is > 0 && childSession != parentSession && !wts.IsChildSessionLoggedOn(childSession.Value))
+                    wts.LogoffChildSession(childSession.Value);
+                connectionTimeout.Interval = ChildLogonTimeout;
+                ConnectView(reconnecting: false, credential: cred);
             }
             else
             {
-                view.SetInitialProgram(null, null);
-                Log($"Missing agent executable: {agentPath}");
+                connectionTimeout.Interval = ManualLogonTimeout;
+                if (startWithPrompt)
+                    ConnectView(reconnecting: false);
+                if (connection != attempt || disconnecting || workspace.State != WorkspaceState.Connecting)
+                    return;
+                view?.SetInteractive(true);
+                connectionTimeout.Start();
+                Log("已取消凭据弹窗：您可直接点击下方子会话画面手动输入密码登录，完成后将自动切换为只读并启动 Agent。");
             }
-            if (reconnecting)
-                view.Reconnect();
-            else
-                view.Connect();
-            connectionTimeout.Start();
-            Log($"Frame-buffer redirection: {FrameBufferStatus}.");
         }
-        catch (Exception ex) when (IsOperational(ex)) { Fault($"RDP connection failed: {ex.Message}"); }
+        catch (Exception ex) when (IsOperational(ex))
+        {
+            Fault($"RDP logon fallback failed (0x{ex.HResult:X8}).");
+        }
         UpdateUi();
     }
 
     private void DisconnectSession()
     {
+        logonStallTimer.Stop();
+        connectionTimeout.Interval = ChildLogonTimeout;
         disconnecting = true;
         ClearAgentRunOnce();
         connection?.Cancel();
@@ -490,6 +600,10 @@ internal sealed partial class MainForm : Form
     {
         ClearAgentRunOnce();
         connectionTimeout.Stop();
+        connectionTimeout.Interval = ChildLogonTimeout;
+        logonStallTimer.Stop();
+        interactiveLogonPending = false;
+        view?.ClearEphemeralCredentials();
         connection?.Cancel();
         connection?.Dispose();
         connection = null;
@@ -672,6 +786,7 @@ internal sealed partial class MainForm : Form
         enable.Visible = UiVisibility.ShowEnable(IsDebugBuild, enabled);
         enable.Enabled = enabled == false && !busy && canChangeSession;
         connect.Enabled = canChangeSession && enabled == true && (workspace.State is WorkspaceState.Disconnected or WorkspaceState.Faulted) && !busy;
+        credentialConnect.Enabled = connect.Enabled;
         reconnect.Enabled = canChangeSession && enabled == true && !disconnecting && (workspace.State == WorkspaceState.Connecting || connected ||
             ((workspace.State is WorkspaceState.Disconnected or WorkspaceState.Faulted) && !busy));
         resetChild.Enabled = canChangeSession && enabled == true && childSession is > 0 && childSession != parentSession && !busy && !disconnecting;
@@ -751,6 +866,7 @@ internal sealed partial class MainForm : Form
             TryLogoffChildSessionOnExit(parentSession, () => wts.GetChildSessionId(), wts.LogoffChildSession,
                 TimeSpan.FromSeconds(5));
             connectionTimeout.Dispose();
+            logonStallTimer.Dispose();
             lifetime.Dispose();
         }
         base.Dispose(disposing);

@@ -21,6 +21,10 @@ public sealed class RdpChildSessionHost : AxHost
     private int attachedSinks;
     private string? initialProgram;
     private string? startupDirectory;
+    private string? credentialDomain;
+    private string? credentialUserName;
+    private string? credentialPassword;
+    private bool passwordApplied;
 
     public RdpChildSessionHost(Guid clsid) : base(clsid.ToString("B"))
     {
@@ -36,12 +40,17 @@ public sealed class RdpChildSessionHost : AxHost
             (4, (Action<int>)(reason => Post(() =>
             {
                 connectRequested = false;
+                ClearEphemeralCredentials();
                 SetInteractive(false);
                 SessionDisconnected?.Invoke(reason);
             }))),
             (10, (Action<int>)(code => Post(() => FatalError?.Invoke(code)))),
             (11, (Action<int>)(code => Post(() => Diagnostic?.Invoke($"RDP warning: {code}.")))),
-            (22, (Action<int>)(code => Post(() => Diagnostic?.Invoke($"RDP logon error: {code}."))))
+            (22, (Action<int>)(code => Post(() =>
+            {
+                Diagnostic?.Invoke($"RDP logon error: {code}.");
+                LogonError?.Invoke(code);
+            })))
         ];
         SetInteractive(false);
     }
@@ -57,7 +66,10 @@ public sealed class RdpChildSessionHost : AxHost
     public event Action? LoginCompleted;
     public event Action<int>? SessionDisconnected;
     public event Action<int>? FatalError;
+    public event Action<int>? LogonError;
     public event Action<string>? Diagnostic;
+
+    public static bool IsLogonFailureCode(int code) => code >= -1;
 
     public static IEnumerable<Guid> ProbeRegisteredClasses() => Candidates.Where(clsid =>
     {
@@ -92,6 +104,7 @@ public sealed class RdpChildSessionHost : AxHost
 
     protected override void DetachSink()
     {
+        ClearEphemeralCredentials();
         if (control is not null)
             while (attachedSinks > 0)
             {
@@ -110,11 +123,44 @@ public sealed class RdpChildSessionHost : AxHost
         startupDirectory = workingDirectory;
     }
 
+    public void SetEphemeralCredentials(string? domain, string? userName, string? password)
+    {
+        if (connectRequested)
+            throw new InvalidOperationException("Set ephemeral credentials before connecting.");
+        credentialDomain = domain;
+        credentialUserName = userName;
+        credentialPassword = password;
+    }
+
+    public void ClearEphemeralCredentials()
+    {
+        credentialDomain = credentialUserName = credentialPassword = null;
+        if (control is not null && passwordApplied)
+        {
+            // Some ActiveX versions reject changes while connected. Try again on disconnect.
+            try
+            {
+                ((dynamic)control).AdvancedSettings8.ClearTextPassword = string.Empty;
+                passwordApplied = false;
+            }
+            catch (Exception ex) when (IsCredentialPropertyError(ex)) { }
+        }
+    }
+
+    private static bool IsCredentialPropertyError(Exception ex) => ex is COMException or ArgumentException
+        or NotSupportedException or InvalidOperationException or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException;
+
     public void Connect()
     {
-        EnsureAvailable();
         if (connectRequested)
             throw new InvalidOperationException("RDP is already connecting or connected.");
+        try { ConnectCore(); }
+        finally { credentialDomain = credentialUserName = credentialPassword = null; }
+    }
+
+    private void ConnectCore()
+    {
+        EnsureAvailable();
         SetInteractive(false);
         FrameBufferRedirectionSupported = null;
         dynamic client = control!;
@@ -175,6 +221,19 @@ public sealed class RdpChildSessionHost : AxHost
                 startupApplied = true;
             }, "use the logon fallback or manual child startup");
         }
+        if (!string.IsNullOrEmpty(credentialUserName))
+            client.UserName = credentialUserName;
+        if (!string.IsNullOrEmpty(credentialDomain))
+            client.Domain = credentialDomain;
+        if (!string.IsNullOrEmpty(credentialPassword))
+        {
+            passwordApplied = true;
+            try { advanced.ClearTextPassword = credentialPassword; }
+            catch (Exception ex) when (IsCredentialPropertyError(ex))
+            {
+                Diagnostic?.Invoke("RDP did not accept the temporary password.");
+            }
+        }
         connectRequested = true;
         try
         {
@@ -183,6 +242,7 @@ public sealed class RdpChildSessionHost : AxHost
         catch
         {
             connectRequested = false;
+            ClearEphemeralCredentials();
             throw;
         }
     }
