@@ -40,7 +40,7 @@ public sealed class WtsChildSessionService
                 return null; // WTS has not created a child session yet.
             throw new Win32Exception(error);
         }
-        return id == uint.MaxValue ? null : checked((int)id);
+        return id is 0 or uint.MaxValue ? null : checked((int)id);
     }
 
     public bool IsChildSessionLoggedOn(int sessionId) => GetChildLogonState(sessionId) == ChildLogonState.LoggedOn;

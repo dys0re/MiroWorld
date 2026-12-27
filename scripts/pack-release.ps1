@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "0.9.1",
+    [string]$Version = "0.9.2",
     [string]$OutputDir = "artifacts\releases",
     [string]$NuGetSource = ""
 )
