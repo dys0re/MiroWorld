@@ -5,6 +5,8 @@ using System.Security.Principal;
 
 namespace MiroWorld.Windows;
 
+public enum ChildLogonState { Unknown, NotLoggedOn, LoggedOn }
+
 public sealed class WtsChildSessionService
 {
     public static int CurrentSessionId
@@ -40,6 +42,38 @@ public sealed class WtsChildSessionService
         }
         return id == uint.MaxValue ? null : checked((int)id);
     }
+
+    public bool IsChildSessionLoggedOn(int sessionId) => GetChildLogonState(sessionId) == ChildLogonState.LoggedOn;
+
+    public ChildLogonState GetChildLogonState(int sessionId)
+    {
+        // -1 is WTS_CURRENT_SESSION, not a real session ID.
+        if (sessionId < 0)
+            return ChildLogonState.Unknown;
+        const int WTSUserName = 5;
+        nint buffer = 0;
+        try
+        {
+            if (!WTSQuerySessionInformationW(0, sessionId, WTSUserName, out buffer, out var bytesReturned) ||
+                buffer == 0 || bytesReturned < sizeof(char))
+                return ChildLogonState.Unknown;
+
+            return Marshal.ReadInt16(buffer) == 0 ? ChildLogonState.NotLoggedOn : ChildLogonState.LoggedOn;
+        }
+        finally
+        {
+            if (buffer != 0)
+                WTSFreeMemory(buffer);
+        }
+    }
+
+    [DllImport("wtsapi32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool WTSQuerySessionInformationW(nint server, int sessionId, int infoClass,
+        out nint buffer, out uint bytesReturned);
+
+    [DllImport("wtsapi32.dll", ExactSpelling = true)]
+    private static extern void WTSFreeMemory(nint buffer);
 
     public async Task EnableChildSessionsWithUac()
     {
