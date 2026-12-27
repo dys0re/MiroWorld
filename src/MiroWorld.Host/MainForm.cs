@@ -388,7 +388,8 @@ internal sealed partial class MainForm : Form
                     // Reconnecting to an already-logged-on (Disc) child session fires OnConnected without OnLoginComplete.
                     if (childSession is > 0 && childSession != parentSession && wts.IsChildSessionLoggedOn(childSession.Value))
                     {
-                        CompleteChildLogon(candidate);
+                        if (!CompleteChildLogon(candidate))
+                            return;
                         Log($"Reattached to existing child session {childSession} (read-only). Successful reconnects: {workspace.ReconnectCount}.");
                         UpdateUi();
                         autoHandshake = RunUiAsync(AutoHandshakeAsync);
@@ -410,7 +411,8 @@ internal sealed partial class MainForm : Form
                         return;
                     if (workspace.State == WorkspaceState.Connecting)
                     {
-                        CompleteChildLogon(candidate);
+                        if (!CompleteChildLogon(candidate))
+                            return;
                         RefreshWts();
                         Log($"Child login complete (read-only). Successful reconnects: {workspace.ReconnectCount}.");
                         autoHandshake = RunUiAsync(AutoHandshakeAsync);
@@ -504,15 +506,20 @@ internal sealed partial class MainForm : Form
         Log($"Frame-buffer redirection: {FrameBufferStatus}.");
     }
 
-    private void CompleteChildLogon(RdpChildSessionHost candidate)
+    private bool CompleteChildLogon(RdpChildSessionHost candidate)
     {
         connectionTimeout.Stop();
         connectionTimeout.Interval = ChildLogonTimeout;
         logonStallTimer.Stop();
         interactiveLogonPending = false;
         candidate.ClearEphemeralCredentials();
-        candidate.SetInteractive(false);
+        if (!candidate.SetInteractive(false))
+        {
+            Fault("Unable to release RDP input after child logon.");
+            return false;
+        }
         workspace.ConfirmConnected();
+        return true;
     }
 
     private void HandleChildLogonFallback(bool startWithPrompt = false)
@@ -525,7 +532,6 @@ internal sealed partial class MainForm : Form
         credentialFallbackAttempted = interactiveLogonPending = true;
         if (!Visible)
             ShowConsole();
-        view?.SetInteractive(true);
         if (!startWithPrompt)
             Log("检测到子会话停留在 Windows 登录界面（常见于 Win11 指纹/PIN 登录），正在请求系统凭据验证...");
         UpdateUi();
@@ -542,7 +548,7 @@ internal sealed partial class MainForm : Form
             if (cred is not null)
             {
                 Log("已获取临时凭据，正在重新连接子会话...");
-                RefreshWts();
+                // Replace only the client viewport; leave the Windows session intact.
                 var stalled = view;
                 view = null; // Ignore disconnect callbacks from the discarded ActiveX control.
                 if (stalled is not null)
@@ -551,8 +557,6 @@ internal sealed partial class MainForm : Form
                     catch (Exception ex) when (IsOperational(ex)) { Log("Could not disconnect the previous RDP view cleanly."); }
                     finally { stalled.Dispose(); }
                 }
-                if (childSession is > 0 && childSession != parentSession && !wts.IsChildSessionLoggedOn(childSession.Value))
-                    wts.LogoffChildSession(childSession.Value);
                 connectionTimeout.Interval = ChildLogonTimeout;
                 ConnectView(reconnecting: false, credential: cred);
             }

@@ -69,7 +69,8 @@ public sealed class RdpChildSessionHost : AxHost
     public event Action<int>? LogonError;
     public event Action<string>? Diagnostic;
 
-    public static bool IsLogonFailureCode(int code) => code >= -1;
+    public static bool IsLogonFailureCode(int code) =>
+        code is -1 or 0 or 1 or 2 or unchecked((int)0xC000006D) or unchecked((int)0xC000006E) or unchecked((int)0xC0000224);
 
     public static IEnumerable<Guid> ProbeRegisteredClasses() => Candidates.Where(clsid =>
     {
@@ -155,7 +156,7 @@ public sealed class RdpChildSessionHost : AxHost
         if (connectRequested)
             throw new InvalidOperationException("RDP is already connecting or connected.");
         try { ConnectCore(); }
-        finally { credentialDomain = credentialUserName = credentialPassword = null; }
+        finally { ClearEphemeralCredentials(); }
     }
 
     private void ConnectCore()

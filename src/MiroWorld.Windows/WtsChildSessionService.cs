@@ -5,6 +5,8 @@ using System.Security.Principal;
 
 namespace MiroWorld.Windows;
 
+public enum ChildLogonState { Unknown, NotLoggedOn, LoggedOn }
+
 public sealed class WtsChildSessionService
 {
     public static int CurrentSessionId
@@ -41,17 +43,22 @@ public sealed class WtsChildSessionService
         return id == uint.MaxValue ? null : checked((int)id);
     }
 
-    public bool IsChildSessionLoggedOn(int sessionId)
+    public bool IsChildSessionLoggedOn(int sessionId) => GetChildLogonState(sessionId) == ChildLogonState.LoggedOn;
+
+    public ChildLogonState GetChildLogonState(int sessionId)
     {
         // -1 is WTS_CURRENT_SESSION, not a real session ID.
         if (sessionId < 0)
-            return false;
+            return ChildLogonState.Unknown;
         const int WTSUserName = 5;
         nint buffer = 0;
         try
         {
-            return WTSQuerySessionInformationW(0, sessionId, WTSUserName, out buffer, out var bytesReturned) &&
-                buffer != 0 && bytesReturned >= sizeof(char) && Marshal.ReadInt16(buffer) != 0;
+            if (!WTSQuerySessionInformationW(0, sessionId, WTSUserName, out buffer, out var bytesReturned) ||
+                buffer == 0 || bytesReturned < sizeof(char))
+                return ChildLogonState.Unknown;
+
+            return Marshal.ReadInt16(buffer) == 0 ? ChildLogonState.NotLoggedOn : ChildLogonState.LoggedOn;
         }
         finally
         {

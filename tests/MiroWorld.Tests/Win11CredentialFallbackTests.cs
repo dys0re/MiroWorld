@@ -20,6 +20,11 @@ public sealed class Win11CredentialFallbackTests
     [Theory]
     [InlineData(1, true)]
     [InlineData(0, true)]
+    [InlineData(2, true)]
+    [InlineData(3, false)]
+    [InlineData(unchecked((int)0xC000006D), true)]
+    [InlineData(unchecked((int)0xC000006E), true)]
+    [InlineData(unchecked((int)0xC0000224), true)]
     [InlineData(-1, true)]
     [InlineData(-2, false)]
     [InlineData(-3, false)]
@@ -47,13 +52,17 @@ public sealed class Win11CredentialFallbackTests
     public void WtsReportsCurrentSessionUser()
     {
         var wts = new WtsChildSessionService();
+        Assert.Equal(ChildLogonState.LoggedOn, wts.GetChildLogonState(WtsChildSessionService.CurrentSessionId));
         Assert.True(wts.IsChildSessionLoggedOn(WtsChildSessionService.CurrentSessionId));
     }
 
-    [Fact]
-    public void WtsRejectsInvalidSessionId()
+    [Theory]
+    [InlineData(-1)] // WTS_CURRENT_SESSION is rejected as an explicit ID.
+    [InlineData(int.MaxValue)] // A nonexistent ID exercises a failed native WTS query.
+    public void InvalidOrFailedWtsQueryIsNotEvidenceThatASessionCanBeLoggedOff(int sessionId)
     {
         var wts = new WtsChildSessionService();
-        Assert.False(wts.IsChildSessionLoggedOn(-1));
+        Assert.Equal(ChildLogonState.Unknown, wts.GetChildLogonState(sessionId));
+        Assert.False(wts.IsChildSessionLoggedOn(sessionId));
     }
 }
